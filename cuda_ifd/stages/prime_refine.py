@@ -194,7 +194,9 @@ def run_prime_refinement_batch_gpu(
     n_passes: int = 1,
     opls_version: str = "OPLS_2005",
     refine_backbone: bool = False,
-    device_id: int = 3,
+    device_id: int = 0,
+    membrane_spec=None,
+    covalent_meta: dict | None = None,
 ):
     """STAGE COMPILE_RESIDUE_LIST + PRIME_REFINEMENT (SIDE_PRED + SITE_OPT) on CUDA.
 
@@ -212,11 +214,16 @@ def run_prime_refinement_batch_gpu(
         a.chain = "Z"
         a.resnum = 999
     tmpl.extend(lig_copy)
+    n_lig = lig_copy.atom_total
+    if covalent_meta is not None:
+        from cuda_ifd.stages.covalent import form_covalent_bond_in_complex
+        tmpl = form_covalent_bond_in_complex(tmpl, n_rec, covalent_meta)
+        n_rec = tmpl.atom_total - n_lig
     n_tot = tmpl.atom_total
     lig_indices = np.arange(n_rec, n_tot, dtype=np.int32)
 
     # Extract exact OPLS + VSGB force field ONCE for all B complexes!
-    cff, _, _ = extract_opls_from_structure(tmpl, opls_version, assign_vsgb=True)
+    cff, _, _ = extract_opls_from_structure(tmpl, opls_version, assign_vsgb=True, membrane_spec=membrane_spec)
 
     # Assemble batch coordinates [B, n_tot, 3]
     base_xyz = np.array(tmpl.getXYZ(), dtype=np.float64)
@@ -325,11 +332,10 @@ def run_prime_refinement_batch_gpu(
     refined_complexes = []
     for b in range(B):
         # Extract refined receptor and refined complex
-        rec_b = full_apo_receptor.copy()
-        rec_b.setXYZ(min_coords[b, :n_rec, :])
-        lig_b_coords = min_coords[b, n_rec:, :].copy()
         cplx_b = tmpl.copy()
         cplx_b.setXYZ(min_coords[b])
+        rec_b = cplx_b.extract(list(range(1, n_rec + 1)))
+        lig_b_coords = min_coords[b, n_rec:, :].copy()
         cplx_b.property["r_psp_Prime_Energy"] = float(energies[b]["total"])
         refined_complexes.append({
             "complex_st": cplx_b,

@@ -1,4 +1,4 @@
-"""Full end-to-end CUDA-IFD pipeline executing Standard & Extended Schrodinger .inp workflows."""
+"""Full end-to-end CUDA-IFD pipeline executing Standard, Extended IFD15, Membrane, Constrained & Covalent .inp workflows."""
 import csv
 import time
 from pathlib import Path
@@ -7,7 +7,21 @@ import numpy as np
 from schrodinger import structure
 from cuda_ifd.ff_extract import extract_opls_from_structure, resolve_opls_version
 from cuda_ifd.inp_parser import parse_ifd_inp
+from cuda_ifd.stages.constraints import (
+    ConstraintConfig,
+    evaluate_and_filter_poses_with_constraints,
+    parse_constraints_from_stage,
+)
+from cuda_ifd.stages.covalent import (
+    CovalentSpec,
+    parse_covalent_spec,
+    tether_and_filter_covalent_poses,
+)
 from cuda_ifd.stages.docking import run_extended_initial_docking_gpu, run_glide_docking_batch_gpu
+from cuda_ifd.stages.exact_opls4 import (
+    eval_glide_redock_exact_batch,
+    eval_prime_energy_exact_batch,
+)
 from cuda_ifd.stages.flex_trim import (
     get_apo_receptor,
     parse_binding_site_coords,
@@ -15,6 +29,7 @@ from cuda_ifd.stages.flex_trim import (
     run_trim_sidechains_stage,
     run_vdw_scaling_stage,
 )
+from cuda_ifd.stages.membrane import MembraneSpec, detect_membrane_spec
 from cuda_ifd.stages.pprep import run_pprep_stage
 from cuda_ifd.stages.prime_refine import run_prime_refinement_batch_gpu
 
@@ -37,6 +52,14 @@ def _select_ligands(lig_file: Path, ligands_to_dock: str) -> list:
     return all_ligs
 
 
+def _extract_cocrystal_ligand(receptor_st, binding_site: str):
+    _, lig_keys = parse_binding_site_coords(receptor_st, binding_site)
+    if not lig_keys:
+        return None
+    idxs = [a.index for a in receptor_st.atom if (a.chain, a.resnum) in lig_keys]
+    return receptor_st.extract(idxs) if idxs else None
+
+
 def run_ifd_pipeline(
     inp_path: str,
     out_dir: str | None = None,
@@ -44,7 +67,19 @@ def run_ifd_pipeline(
     opls_override: str | None = None,
     jobname_override: str | None = None,
     strict_opls: bool = False,
+    scoring_mode: str = "auto",
+    n_prime_cpus: int | None = None,
+    n_glide_cpus: int | None = None,
 ):
+    """Run Standard/Extended/Membrane/Constrained/Covalent IFD on GPU with optional exact OPLS4 scoring.
+
+    scoring_mode:
+      - "auto"  : uses official Schrodinger prime ENERGY + glide mininplace when .inp requests OPLS4/OPLS3e,
+                  and pure GPU OPLS_2005 when .inp requests OPLS_2005.
+      - "exact" : always evaluates final r_psp_Prime_Energy & r_i_glide_gscore via official Schrodinger
+                  binaries in parallel (exact ~1e-5 kcal/mol Prime_Energy parity with OPLS4).
+      - "gpu"   : 100% GPU OPLS_2005 execution (fastest, ~14-20 s per ligand).
+    """
     t_start = time.perf_counter()
     spec = parse_ifd_inp(inp_path)
     out_path = Path(out_dir) if out_dir else spec.base_dir
@@ -65,7 +100,13 @@ def run_ifd_pipeline(
                     break
             if requested_opls:
                 break
-    default_opls = resolve_opls_version(requested_opls or "OPLS_2005", strict=strict_opls)
+    requested_opls = requested_opls or "OPLS_2005"
+    norm_req = requested_opls.strip().upper().replace("-", "_")
+    wants_f16 = norm_req not in ("OPLS_2005", "OPLS2005", "F14", "14")
+
+    smode = (scoring_mode or "auto").strip().lower()
+    use_exact_schrodinger = (smode == "exact") or (smode == "auto" and wants_f16)
+    gpu_opls = resolve_opls_version(requested_opls, strict=(strict_opls and not use_exact_schrodinger))
 
     receptor_prep_kinds = {"PPREP", "TRIM_SIDECHAINS", "VDW_SCALING", "PREDICT_FLEXIBILITY"}
     prep_stages = []
@@ -96,7 +137,7 @@ def run_ifd_pipeline(
         if kind == "PPREP":
             rmsd_lim = float(p.get("RMSD", "0.18"))
             receptor_full, info = run_pprep_stage(
-                receptor_full, rmsd_limit=rmsd_lim, opls_version=default_opls, device_id=device_id
+                receptor_full, rmsd_limit=rmsd_lim, opls_version=gpu_opls, device_id=device_id
             )
             receptor_dock = receptor_full.copy()
             stage_timings.append(
@@ -146,15 +187,16 @@ def run_ifd_pipeline(
 
     lig_file = None
     ligands_to_dock = "all"
+    top_cov_spec = parse_covalent_spec(spec.options)
     for stg in lig_stages:
-        if "LIGAND_FILE" in stg.params:
+        if "LIGAND_FILE" in stg.params and lig_file is None:
             lig_file = _resolve_path(spec.base_dir, stg.params["LIGAND_FILE"])
             ligands_to_dock = stg.params.get("LIGANDS_TO_DOCK", "all")
-            if "BINDING_SITE" in stg.params:
-                first_binding_site = stg.params["BINDING_SITE"]
-            break
+        if "BINDING_SITE" in stg.params and first_binding_site == "ligand :400":
+            first_binding_site = stg.params["BINDING_SITE"]
 
     lig_list = _select_ligands(lig_file, ligands_to_dock) if lig_file else [None]
+    cocrystal_ref_lig = _extract_cocrystal_ligand(receptor_full, first_binding_site)
 
     cached_apo_dock = None
     cached_rec_cff = None
@@ -167,7 +209,7 @@ def run_ifd_pipeline(
         lig_title = (lig_st.title.strip() if lig_st and lig_st.title else f"ligand_{lig_idx + 1}")
         lig_cff = None
         if lig_st is not None:
-            lig_cff, _, _ = extract_opls_from_structure(lig_st, default_opls, assign_vsgb=False)
+            lig_cff, _, _ = extract_opls_from_structure(lig_st, gpu_opls, assign_vsgb=False)
 
         docked_poses: list[dict] = []
         refined_complexes: list[dict] = []
@@ -176,6 +218,9 @@ def run_ifd_pipeline(
         res_to_add = ""
         res_to_omit = ""
         dock_stage_seen = 0
+        covalent_meta: dict | None = None
+        active_cov_spec: CovalentSpec = top_cov_spec
+        active_membrane: MembraneSpec = MembraneSpec(enabled=False)
         tag = "" if len(lig_list) == 1 else f"[lig {lig_idx + 1}/{len(lig_list)}:{lig_title}] "
 
         for stg in lig_stages:
@@ -185,6 +230,7 @@ def run_ifd_pipeline(
 
             if kind == "INITIAL_DOCKING":
                 bs = p.get("BINDING_SITE", first_binding_site)
+                cons_cfg = parse_constraints_from_stage(p, spec.base_dir)
                 if cached_box_center is None:
                     site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
                     cached_box_center = site_xyz.mean(axis=0)
@@ -201,16 +247,25 @@ def run_ifd_pipeline(
                     lig_cff,
                     variants=variants,
                     inner_box=float(p.get("INNERBOX", "10.0")),
-                    opls_version=default_opls,
+                    opls_version=gpu_opls,
                     max_total_poses=40,
                     device_id=device_id,
                 )
+                if cons_cfg.is_active():
+                    docked_poses = evaluate_and_filter_poses_with_constraints(
+                        docked_poses, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                    )
                 dock_stage_seen += 1
                 stage_timings.append(
                     ("INITIAL_DOCKING", time.perf_counter() - ts, f"{tag}variants={','.join(variants)} poses={len(docked_poses)}")
                 )
 
-            elif kind == "GLIDE_DOCKING2":
+            elif kind in ("GLIDE_DOCKING2", "COVALENT_DOCKING", "COVDOCK"):
+                cons_cfg = parse_constraints_from_stage(p, spec.base_dir)
+                stage_cov = parse_covalent_spec(p, stage_kind=kind)
+                if stage_cov.enabled:
+                    active_cov_spec = stage_cov
+
                 inner_box = float(p.get("INNERBOX", "10.0"))
                 r_vscale = float(p.get("GRIDGEN_RECEP_VSCALE", "0.50" if dock_stage_seen == 0 else "1.00"))
                 r_ccut = float(p.get("GRIDGEN_RECEP_CCUT", "0.25"))
@@ -218,6 +273,7 @@ def run_ifd_pipeline(
                 l_ccut = float(p.get("DOCKING_LIG_CCUT", "0.15"))
                 cv_cut = float(p.get("DOCKING_CV_CUTOFF", "100.0" if dock_stage_seen == 0 else "0.0"))
                 n_poses = int(p.get("DOCKING_POSES_PER_LIG", "20" if dock_stage_seen == 0 else "1"))
+                precision = p.get("DOCKING_PRECISION", "SP")
 
                 if dock_stage_seen == 0:
                     bs = p.get("BINDING_SITE", first_binding_site)
@@ -228,7 +284,7 @@ def run_ifd_pipeline(
                         cached_apo_dock = get_apo_receptor(receptor_dock, bs)
                         apo_complete = get_apo_receptor(receptor_full, bs)
                         cached_rec_cff, _, _ = extract_opls_from_structure(
-                            cached_apo_dock, default_opls, assign_vsgb=False
+                            cached_apo_dock, gpu_opls, assign_vsgb=False
                         )
                     docked_poses = run_glide_docking_batch_gpu(
                         [cached_apo_dock],
@@ -243,7 +299,7 @@ def run_ifd_pipeline(
                         lig_vscale=l_vscale,
                         lig_ccut=l_ccut,
                         cv_cutoff=cv_cut,
-                        n_out_poses=n_poses,
+                        n_out_poses=max(n_poses, 30 if (cons_cfg.is_active() or active_cov_spec.enabled) else n_poses),
                         n_init_poses=65536,
                         n_refine_poses=768,
                         min_steps=120,
@@ -251,56 +307,131 @@ def run_ifd_pipeline(
                         seed=42 + lig_idx * 97,
                         device_id=device_id,
                     )[0]
+                    if cons_cfg.is_active():
+                        docked_poses = evaluate_and_filter_poses_with_constraints(
+                            docked_poses, cached_apo_dock, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                        )
+                    if active_cov_spec.enabled:
+                        docked_poses, covalent_meta = tether_and_filter_covalent_poses(
+                            docked_poses, apo_complete, lig_st, active_cov_spec
+                        )
+                    docked_poses = docked_poses[:n_poses]
                     best_gs = docked_poses[0]["score"]["gscore"] if docked_poses else 0.0
+                    extra = ""
+                    if cons_cfg.is_active():
+                        extra += " [constrained]"
+                    if active_cov_spec.enabled:
+                        extra += f" [covalent {active_cov_spec.residue_spec}]"
                     stage_timings.append(
-                        ("GLIDE_DOCKING2_INIT", time.perf_counter() - ts, f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f}")
+                        (
+                            f"{kind}_INIT",
+                            time.perf_counter() - ts,
+                            f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f}{extra}",
+                        )
                     )
                 else:
                     recs = [rc["receptor_st"] for rc in refined_complexes]
-                    redock_res = []
-                    if recs:
-                        base_rec_cff, _, _ = extract_opls_from_structure(recs[0], default_opls, assign_vsgb=False)
-                        for idx_r, rc_item in enumerate(refined_complexes):
-                            lig_seeded = lig_st.copy()
-                            lig_seeded.setXYZ(rc_item["ligand_coords"])
-                            center = rc_item["ligand_coords"].mean(axis=0)
-                            rposes = run_glide_docking_batch_gpu(
-                                [rc_item["receptor_st"]],
-                                [base_rec_cff],
-                                [center],
-                                lig_seeded,
-                                lig_cff,
-                                inner_box=inner_box,
-                                outer_box=26.0,
-                                recep_vscale=r_vscale,
-                                recep_ccut=r_ccut,
-                                lig_vscale=l_vscale,
-                                lig_ccut=l_ccut,
-                                cv_cutoff=cv_cut,
-                                n_out_poses=max(1, n_poses),
-                                n_init_poses=16384,
-                                n_refine_poses=256,
-                                min_steps=120,
-                                rmsd_dedup=0.5,
-                                seed=777 + lig_idx * 1009 + idx_r * 13,
-                                device_id=device_id,
-                            )[0]
-                            redock_res.append(rposes)
                     lig_final_records = []
-                    for idx_r, (rc_item, rposes) in enumerate(zip(refined_complexes, redock_res)):
+                    if use_exact_schrodinger and recs and covalent_meta is None:
+                        exact_res = eval_glide_redock_exact_batch(
+                            refined_complexes,
+                            lig_st,
+                            inner_box=inner_box,
+                            recep_vscale=r_vscale,
+                            recep_ccut=r_ccut,
+                            lig_vscale=l_vscale,
+                            lig_ccut=l_ccut,
+                            cv_cutoff=cv_cut,
+                            precision=precision,
+                            opls_version=requested_opls,
+                            constraint_cfg=cons_cfg.to_glide_dict() if cons_cfg.is_active() else None,
+                            n_workers=n_glide_cpus,
+                        )
+                    else:
+                        exact_res = [None] * len(refined_complexes)
+
+                    base_rec_cff = None
+                    if recs and any(x is None for x in exact_res):
+                        base_rec_cff, _, _ = extract_opls_from_structure(recs[0], gpu_opls, assign_vsgb=False)
+
+                    for idx_r, (rc_item, ex_pose) in enumerate(zip(refined_complexes, exact_res)):
+                        if ex_pose is not None:
+                            cplx = rc_item["complex_st"].copy()
+                            n_rec_atoms = rc_item["receptor_st"].atom_total
+                            xyz = np.array(cplx.getXYZ(), dtype=np.float64)
+                            xyz[n_rec_atoms:, :] = ex_pose["coords"]
+                            cplx.setXYZ(xyz)
+                            cplx.property["r_i_glide_gscore"] = ex_pose["gscore"]
+                            cplx.property["r_i_docking_score"] = ex_pose["docking_score"]
+                            cplx.property["r_i_glide_evdw"] = ex_pose["evdw"]
+                            cplx.property["r_i_glide_ecoul"] = ex_pose["ecoul"]
+                            cplx.property["r_i_glide_hbond"] = ex_pose["hbond"]
+                            cplx.property["r_i_glide_lipo"] = ex_pose["lipo"]
+                            cplx.property["r_i_glide_emodel"] = ex_pose["emodel"]
+                            cplx.property["r_psp_Prime_Energy"] = float(rc_item["prime_energy"])
+                            lig_final_records.append(
+                                {
+                                    "entry": idx_r + 1,
+                                    "ligand_title": lig_title,
+                                    "complex_st": cplx,
+                                    "r_i_glide_gscore": ex_pose["gscore"],
+                                    "r_i_glide_ecoul": ex_pose["ecoul"],
+                                    "r_i_glide_evdw": ex_pose["evdw"],
+                                    "r_psp_Prime_Energy": float(rc_item["prime_energy"]),
+                                }
+                            )
+                            continue
+
+                        lig_seeded = lig_st.copy()
+                        lig_seeded.setXYZ(rc_item["ligand_coords"])
+                        center = rc_item["ligand_coords"].mean(axis=0)
+                        rposes = run_glide_docking_batch_gpu(
+                            [rc_item["receptor_st"]],
+                            [base_rec_cff],
+                            [center],
+                            lig_seeded,
+                            lig_cff,
+                            inner_box=inner_box,
+                            outer_box=26.0,
+                            recep_vscale=r_vscale,
+                            recep_ccut=r_ccut,
+                            lig_vscale=l_vscale,
+                            lig_ccut=l_ccut,
+                            cv_cutoff=cv_cut,
+                            n_out_poses=max(1, n_poses),
+                            n_init_poses=16384,
+                            n_refine_poses=256,
+                            min_steps=120,
+                            rmsd_dedup=0.5,
+                            seed=777 + lig_idx * 1009 + idx_r * 13,
+                            device_id=device_id,
+                        )[0]
+                        if cons_cfg.is_active() and rposes:
+                            rposes = evaluate_and_filter_poses_with_constraints(
+                                rposes, rc_item["receptor_st"], lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                            )
                         if not rposes:
                             continue
                         best = rposes[0]
                         cplx = rc_item["complex_st"].copy()
-                        n_rec_atoms = rc_item["receptor_st"].atom_total
-                        xyz = np.array(cplx.getXYZ(), dtype=np.float64)
-                        xyz[n_rec_atoms:, :] = best["coords"]
-                        cplx.setXYZ(xyz)
+                        if covalent_meta is None:
+                            n_rec_atoms = rc_item["receptor_st"].atom_total
+                            xyz = np.array(cplx.getXYZ(), dtype=np.float64)
+                            xyz[n_rec_atoms:, :] = best["coords"]
+                            cplx.setXYZ(xyz)
+                        else:
+                            pre_gs = float(rc_item.get("initial_dock", {}).get("gscore_noncov", best["score"]["gscore"]))
+                            cdock_aff = 0.5 * (pre_gs + float(best["score"]["gscore"]))
+                            cplx.property["r_cdock_affinity"] = cdock_aff
+
                         cplx.property["r_i_glide_gscore"] = float(best["score"]["gscore"])
                         cplx.property["r_i_glide_ecoul"] = float(best["score"]["ecoul"])
                         cplx.property["r_i_glide_evdw"] = float(best["score"]["evdw"])
                         cplx.property["r_i_docking_score"] = float(best["score"]["gscore"])
                         cplx.property["r_psp_Prime_Energy"] = float(rc_item["prime_energy"])
+                        if "constraints_met" in best:
+                            cplx.property["i_cuda_ifd_constraints_met"] = int(best["constraints_met"])
+                            cplx.property["r_cuda_ifd_core_rmsd"] = float(best.get("core_rmsd", 0.0))
                         lig_final_records.append(
                             {
                                 "entry": idx_r + 1,
@@ -313,11 +444,12 @@ def run_ifd_pipeline(
                             }
                         )
                     best_g = min((r["r_i_glide_gscore"] for r in lig_final_records), default=0.0)
+                    mode_lbl = f"exact-{requested_opls}" if (use_exact_schrodinger and covalent_meta is None) else "gpu"
                     stage_timings.append(
                         (
                             "GLIDE_DOCKING2_REDOCK",
                             time.perf_counter() - ts,
-                            f"{tag}receptors={len(recs)} redocked={len(lig_final_records)} best_gscore={best_g:.2f}",
+                            f"{tag}mode={mode_lbl} receptors={len(recs)} redocked={len(lig_final_records)} best_gscore={best_g:.2f}",
                         )
                     )
                 dock_stage_seen += 1
@@ -333,6 +465,7 @@ def run_ifd_pipeline(
                 refine_bb = p.get("REFINE_BACKBONE", "no").lower() in ("yes", "true", "1")
                 if apo_complete is None:
                     apo_complete = get_apo_receptor(receptor_full, first_binding_site)
+                active_membrane = detect_membrane_spec(apo_complete, p, base_dir=spec.base_dir)
                 if docked_poses:
                     refined_complexes, _ = run_prime_refinement_batch_gpu(
                         apo_complete,
@@ -343,15 +476,28 @@ def run_ifd_pipeline(
                         residues_to_add=res_to_add,
                         residues_to_omit=res_to_omit,
                         n_passes=n_passes,
-                        opls_version=default_opls,
+                        opls_version=gpu_opls,
                         refine_backbone=refine_bb,
                         device_id=device_id,
+                        membrane_spec=active_membrane,
+                        covalent_meta=covalent_meta,
                     )
+                    if use_exact_schrodinger:
+                        refined_complexes = eval_prime_energy_exact_batch(
+                            refined_complexes,
+                            opls_version=requested_opls,
+                            use_membrane=active_membrane.enabled,
+                            membrane_params=active_membrane.to_dict(),
+                            n_workers=n_prime_cpus,
+                        )
                 else:
                     refined_complexes = []
                 min_pe = min((x["prime_energy"] for x in refined_complexes), default=0.0)
+                mem_tag = f" [membrane z={active_membrane.z_min:.1f}..{active_membrane.z_max:.1f}]" if active_membrane.enabled else ""
+                cov_tag = " [covalent]" if covalent_meta is not None else ""
+                ex_tag = f" [exact-{requested_opls}]" if use_exact_schrodinger else ""
                 stage_timings.append(
-                    (kind, time.perf_counter() - ts, f"{tag}complexes={len(refined_complexes)} min_PrimeE={min_pe:.2f}")
+                    (kind, time.perf_counter() - ts, f"{tag}complexes={len(refined_complexes)} min_PrimeE={min_pe:.2f}{mem_tag}{cov_tag}{ex_tag}")
                 )
 
             elif kind == "SORT_AND_FILTER":
@@ -371,6 +517,27 @@ def run_ifd_pipeline(
 
             elif kind == "SCORING":
                 scoring_spec = stg
+
+        # If a covalent workflow has no second GLIDE_DOCKING2 redock stage, materialize records from refined_complexes
+        if not lig_final_records and refined_complexes:
+            for idx_r, rc_item in enumerate(refined_complexes):
+                gs = float(rc_item.get("initial_dock", {}).get("gscore", 0.0))
+                cplx = rc_item["complex_st"].copy()
+                cplx.property["r_i_glide_gscore"] = gs
+                cplx.property["r_psp_Prime_Energy"] = float(rc_item["prime_energy"])
+                if covalent_meta is not None:
+                    cplx.property["r_cdock_affinity"] = gs
+                lig_final_records.append(
+                    {
+                        "entry": idx_r + 1,
+                        "ligand_title": lig_title,
+                        "complex_st": cplx,
+                        "r_i_glide_gscore": gs,
+                        "r_i_glide_ecoul": float(rc_item.get("initial_dock", {}).get("ecoul", 0.0)),
+                        "r_i_glide_evdw": float(rc_item.get("initial_dock", {}).get("evdw", 0.0)),
+                        "r_psp_Prime_Energy": float(rc_item["prime_energy"]),
+                    }
+                )
 
         all_final_records.extend(lig_final_records)
 

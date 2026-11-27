@@ -153,6 +153,7 @@ def extract_opls_from_structure(
     vdw_scales: np.ndarray | None = None,
     mobile_mask: np.ndarray | None = None,
     assign_vsgb: bool = True,
+    membrane_spec=None,
 ):
     """Extract exact OPLS force field from Schrodinger mmffld into CudaForceField.
 
@@ -189,19 +190,27 @@ def extract_opls_from_structure(
         mm.mmffld_terminate()
 
     vd_eps = assign_vsgb_dielectrics(st) if assign_vsgb else np.ones(n, dtype=np.float64)
-
-    atoms_arr = (NonbondAtom * n)()
+    coords_np = np.array(st.getXYZ(), dtype=np.float64)
+    gb_radii_arr = np.empty(n, dtype=np.float64)
+    gb_scales_arr = np.empty(n, dtype=np.float64)
     for i in range(n):
-        sig, eps, q = nb_raw[i]
         atom = st.atom[i + 1]
         anum = atom.atomic_number
         gb_r, gb_s = OBC_RADII.get(anum, (1.70, 0.80))
         if anum == 1:
-            # Polar H attached to N/O/S gets 1.30 A in OBC2
             for nbr in atom.bonded_atoms:
                 if nbr.atomic_number in (7, 8, 16):
                     gb_r = 1.30
                     break
+        gb_radii_arr[i] = gb_r
+        gb_scales_arr[i] = gb_s
+    if membrane_spec is not None and getattr(membrane_spec, "enabled", False):
+        from cuda_ifd.stages.membrane import apply_membrane_to_dielectrics
+        vd_eps, gb_scales_arr = apply_membrane_to_dielectrics(coords_np, vd_eps, gb_scales_arr, membrane_spec)
+
+    atoms_arr = (NonbondAtom * n)()
+    for i in range(n):
+        sig, eps, q = nb_raw[i]
         vs = float(vdw_scales[i]) if vdw_scales is not None else 1.0
         mob = int(mobile_mask[i]) if mobile_mask is not None else 1
         atoms_arr[i] = NonbondAtom(
@@ -209,8 +218,8 @@ def extract_opls_from_structure(
             epsilon=float(eps),
             charge=float(q),
             vdw_scale=vs,
-            gb_radius=float(gb_r),
-            gb_scale=float(gb_s),
+            gb_radius=float(gb_radii_arr[i]),
+            gb_scale=float(gb_scales_arr[i]),
             vd_eps_in=float(vd_eps[i]),
             is_mobile=mob,
         )
