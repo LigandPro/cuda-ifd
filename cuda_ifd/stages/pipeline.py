@@ -1,0 +1,419 @@
+"""Full end-to-end CUDA-IFD pipeline executing Standard & Extended Schrodinger .inp workflows."""
+import csv
+import time
+from pathlib import Path
+import numpy as np
+
+from schrodinger import structure
+from cuda_ifd.ff_extract import extract_opls_from_structure, resolve_opls_version
+from cuda_ifd.inp_parser import parse_ifd_inp
+from cuda_ifd.stages.docking import run_extended_initial_docking_gpu, run_glide_docking_batch_gpu
+from cuda_ifd.stages.flex_trim import (
+    get_apo_receptor,
+    parse_binding_site_coords,
+    run_predict_flexibility_stage,
+    run_trim_sidechains_stage,
+    run_vdw_scaling_stage,
+)
+from cuda_ifd.stages.pprep import run_pprep_stage
+from cuda_ifd.stages.prime_refine import run_prime_refinement_batch_gpu
+
+
+def _resolve_path(base_dir: Path, raw_path: str) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def _select_ligands(lig_file: Path, ligands_to_dock: str) -> list:
+    all_ligs = list(structure.StructureReader(str(lig_file)))
+    if not all_ligs:
+        raise ValueError(f"No ligand structures found in {lig_file}")
+    mode = (ligands_to_dock or "all").strip().lower()
+    if mode in ("all", "self", ""):
+        return all_ligs
+    if mode.isdigit():
+        idx = int(mode) - 1
+        return [all_ligs[idx]] if 0 <= idx < len(all_ligs) else all_ligs[:1]
+    return all_ligs
+
+
+def run_ifd_pipeline(
+    inp_path: str,
+    out_dir: str | None = None,
+    device_id: int = 0,
+    opls_override: str | None = None,
+    jobname_override: str | None = None,
+    strict_opls: bool = False,
+):
+    t_start = time.perf_counter()
+    spec = parse_ifd_inp(inp_path)
+    out_path = Path(out_dir) if out_dir else spec.base_dir
+    out_path.mkdir(parents=True, exist_ok=True)
+    jobname = jobname_override or spec.options.get("JOBNAME") or Path(inp_path).stem
+
+    if not spec.input_files:
+        raise ValueError(f"No INPUT_FILE specified in {inp_path}")
+    rec_path = _resolve_path(spec.base_dir, spec.input_files[0])
+    receptor_raw = structure.StructureReader.read(str(rec_path))
+
+    requested_opls = opls_override
+    if not requested_opls:
+        for stg in spec.stages:
+            for k in ("OPLS_VERSION", "GRIDGEN_FORCEFIELD", "DOCKING_FORCEFIELD"):
+                if k in stg.params:
+                    requested_opls = stg.params[k]
+                    break
+            if requested_opls:
+                break
+    default_opls = resolve_opls_version(requested_opls or "OPLS_2005", strict=strict_opls)
+
+    receptor_prep_kinds = {"PPREP", "TRIM_SIDECHAINS", "VDW_SCALING", "PREDICT_FLEXIBILITY"}
+    prep_stages = []
+    lig_stages = []
+    seen_lig_stage = False
+    for stg in spec.stages:
+        if not seen_lig_stage and stg.kind in receptor_prep_kinds:
+            prep_stages.append(stg)
+        else:
+            seen_lig_stage = True
+            lig_stages.append(stg)
+
+    receptor_full = receptor_raw.copy()
+    receptor_dock = receptor_raw.copy()
+    apo_complete = None
+    apo_short = None
+    apo_long = None
+    per_atom_scale = None
+    mutated_residues: list[str] = []
+    stage_timings: list[tuple[str, float, str]] = []
+    first_binding_site = "ligand :400"
+
+    for stg in prep_stages:
+        ts = time.perf_counter()
+        kind = stg.kind
+        p = stg.params
+
+        if kind == "PPREP":
+            rmsd_lim = float(p.get("RMSD", "0.18"))
+            receptor_full, info = run_pprep_stage(
+                receptor_full, rmsd_limit=rmsd_lim, opls_version=default_opls, device_id=device_id
+            )
+            receptor_dock = receptor_full.copy()
+            stage_timings.append(
+                ("PPREP", time.perf_counter() - ts, f"heavy_rmsd={info['heavy_rmsd']:.3f}A E={info['energy']:.1f}")
+            )
+
+        elif kind == "TRIM_SIDECHAINS":
+            bs = p.get("BINDING_SITE", first_binding_site)
+            first_binding_site = bs
+            max_res = int(p["MAX_RESIDUES"]) if "MAX_RESIDUES" in p else None
+            receptor_dock, mutated_residues = run_trim_sidechains_stage(
+                receptor_full,
+                bs,
+                residues_mode=p.get("RESIDUES", "AUTO"),
+                distance_cutoff=float(p.get("DISTANCE_CUTOFF", "5.0")),
+                bfactor_cutoff=float(p.get("BFACTOR_CUTOFF", "40.0")),
+                residues_to_omit=p.get("RESIDUES_TO_OMIT", ""),
+                max_residues=max_res,
+            )
+            stage_timings.append(("TRIM_SIDECHAINS", time.perf_counter() - ts, f"trimmed={mutated_residues}"))
+
+        elif kind == "VDW_SCALING":
+            bs = p.get("BINDING_SITE", first_binding_site)
+            first_binding_site = bs
+            per_atom_scale, scaled_res = run_vdw_scaling_stage(
+                receptor_full, bs, sa_cutoff=float(p.get("SA_CUTOFF", "20.0")), device_id=device_id
+            )
+            stage_timings.append(("VDW_SCALING", time.perf_counter() - ts, f"scaled_residues={len(scaled_res)}"))
+
+        elif kind == "PREDICT_FLEXIBILITY":
+            bs = p.get("BINDING_SITE", first_binding_site)
+            first_binding_site = bs
+            apo_complete, apo_short, apo_long, short_r, long_r = run_predict_flexibility_stage(
+                receptor_full,
+                bs,
+                short_cutoff=float(p.get("SHORT_CUTOFF", "5.0")),
+                long_cutoff=float(p.get("LONG_CUTOFF", "6.0")),
+                salt_bridge_cutoff=float(p.get("SALT_BRIDGE_CUTOFF", "6.0")),
+                salt_bridge_distance=float(p.get("SALT_BRIDGE_DISTANCE", "4.0")),
+                salt_bridge_sasa=float(p.get("SALT_BRIDGE_SASA", "0.10")),
+                max_atoms=int(p.get("MAX_ATOMS", "16")),
+                residues_to_omit=p.get("RESIDUES_TO_OMIT", ""),
+                device_id=device_id,
+            )
+            mutated_residues = sorted(set(short_r) | set(long_r))
+            stage_timings.append(("PREDICT_FLEXIBILITY", time.perf_counter() - ts, f"short={short_r} long={long_r}"))
+
+    lig_file = None
+    ligands_to_dock = "all"
+    for stg in lig_stages:
+        if "LIGAND_FILE" in stg.params:
+            lig_file = _resolve_path(spec.base_dir, stg.params["LIGAND_FILE"])
+            ligands_to_dock = stg.params.get("LIGANDS_TO_DOCK", "all")
+            if "BINDING_SITE" in stg.params:
+                first_binding_site = stg.params["BINDING_SITE"]
+            break
+
+    lig_list = _select_ligands(lig_file, ligands_to_dock) if lig_file else [None]
+
+    cached_apo_dock = None
+    cached_rec_cff = None
+    cached_box_center = None
+
+    all_final_records: list[dict] = []
+    scoring_spec = None
+
+    for lig_idx, lig_st in enumerate(lig_list):
+        lig_title = (lig_st.title.strip() if lig_st and lig_st.title else f"ligand_{lig_idx + 1}")
+        lig_cff = None
+        if lig_st is not None:
+            lig_cff, _, _ = extract_opls_from_structure(lig_st, default_opls, assign_vsgb=False)
+
+        docked_poses: list[dict] = []
+        refined_complexes: list[dict] = []
+        lig_final_records: list[dict] = []
+        res_list_cutoff = 5.0
+        res_to_add = ""
+        res_to_omit = ""
+        dock_stage_seen = 0
+        tag = "" if len(lig_list) == 1 else f"[lig {lig_idx + 1}/{len(lig_list)}:{lig_title}] "
+
+        for stg in lig_stages:
+            ts = time.perf_counter()
+            kind = stg.kind
+            p = stg.params
+
+            if kind == "INITIAL_DOCKING":
+                bs = p.get("BINDING_SITE", first_binding_site)
+                if cached_box_center is None:
+                    site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
+                    cached_box_center = site_xyz.mean(axis=0)
+                if apo_complete is None:
+                    apo_complete = get_apo_receptor(receptor_full, bs)
+                apo_mut = apo_long if apo_long is not None else apo_complete
+                variants = [v.strip() for v in p.get("VARIANTS_TO_RUN", "A,B,C,D,E,F,G").split(",") if v.strip()]
+                docked_poses = run_extended_initial_docking_gpu(
+                    apo_complete,
+                    apo_mut,
+                    per_atom_scale,
+                    cached_box_center,
+                    lig_st,
+                    lig_cff,
+                    variants=variants,
+                    inner_box=float(p.get("INNERBOX", "10.0")),
+                    opls_version=default_opls,
+                    max_total_poses=40,
+                    device_id=device_id,
+                )
+                dock_stage_seen += 1
+                stage_timings.append(
+                    ("INITIAL_DOCKING", time.perf_counter() - ts, f"{tag}variants={','.join(variants)} poses={len(docked_poses)}")
+                )
+
+            elif kind == "GLIDE_DOCKING2":
+                inner_box = float(p.get("INNERBOX", "10.0"))
+                r_vscale = float(p.get("GRIDGEN_RECEP_VSCALE", "0.50" if dock_stage_seen == 0 else "1.00"))
+                r_ccut = float(p.get("GRIDGEN_RECEP_CCUT", "0.25"))
+                l_vscale = float(p.get("DOCKING_LIG_VSCALE", "0.50" if dock_stage_seen == 0 else "0.80"))
+                l_ccut = float(p.get("DOCKING_LIG_CCUT", "0.15"))
+                cv_cut = float(p.get("DOCKING_CV_CUTOFF", "100.0" if dock_stage_seen == 0 else "0.0"))
+                n_poses = int(p.get("DOCKING_POSES_PER_LIG", "20" if dock_stage_seen == 0 else "1"))
+
+                if dock_stage_seen == 0:
+                    bs = p.get("BINDING_SITE", first_binding_site)
+                    if cached_box_center is None:
+                        site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
+                        cached_box_center = site_xyz.mean(axis=0)
+                    if cached_apo_dock is None:
+                        cached_apo_dock = get_apo_receptor(receptor_dock, bs)
+                        apo_complete = get_apo_receptor(receptor_full, bs)
+                        cached_rec_cff, _, _ = extract_opls_from_structure(
+                            cached_apo_dock, default_opls, assign_vsgb=False
+                        )
+                    docked_poses = run_glide_docking_batch_gpu(
+                        [cached_apo_dock],
+                        [cached_rec_cff],
+                        [cached_box_center],
+                        lig_st,
+                        lig_cff,
+                        inner_box=inner_box,
+                        outer_box=28.0,
+                        recep_vscale=r_vscale,
+                        recep_ccut=r_ccut,
+                        lig_vscale=l_vscale,
+                        lig_ccut=l_ccut,
+                        cv_cutoff=cv_cut,
+                        n_out_poses=n_poses,
+                        n_init_poses=65536,
+                        n_refine_poses=768,
+                        min_steps=120,
+                        rmsd_dedup=0.6,
+                        seed=42 + lig_idx * 97,
+                        device_id=device_id,
+                    )[0]
+                    best_gs = docked_poses[0]["score"]["gscore"] if docked_poses else 0.0
+                    stage_timings.append(
+                        ("GLIDE_DOCKING2_INIT", time.perf_counter() - ts, f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f}")
+                    )
+                else:
+                    recs = [rc["receptor_st"] for rc in refined_complexes]
+                    redock_res = []
+                    if recs:
+                        base_rec_cff, _, _ = extract_opls_from_structure(recs[0], default_opls, assign_vsgb=False)
+                        for idx_r, rc_item in enumerate(refined_complexes):
+                            lig_seeded = lig_st.copy()
+                            lig_seeded.setXYZ(rc_item["ligand_coords"])
+                            center = rc_item["ligand_coords"].mean(axis=0)
+                            rposes = run_glide_docking_batch_gpu(
+                                [rc_item["receptor_st"]],
+                                [base_rec_cff],
+                                [center],
+                                lig_seeded,
+                                lig_cff,
+                                inner_box=inner_box,
+                                outer_box=26.0,
+                                recep_vscale=r_vscale,
+                                recep_ccut=r_ccut,
+                                lig_vscale=l_vscale,
+                                lig_ccut=l_ccut,
+                                cv_cutoff=cv_cut,
+                                n_out_poses=max(1, n_poses),
+                                n_init_poses=16384,
+                                n_refine_poses=256,
+                                min_steps=120,
+                                rmsd_dedup=0.5,
+                                seed=777 + lig_idx * 1009 + idx_r * 13,
+                                device_id=device_id,
+                            )[0]
+                            redock_res.append(rposes)
+                    lig_final_records = []
+                    for idx_r, (rc_item, rposes) in enumerate(zip(refined_complexes, redock_res)):
+                        if not rposes:
+                            continue
+                        best = rposes[0]
+                        cplx = rc_item["complex_st"].copy()
+                        n_rec_atoms = rc_item["receptor_st"].atom_total
+                        xyz = np.array(cplx.getXYZ(), dtype=np.float64)
+                        xyz[n_rec_atoms:, :] = best["coords"]
+                        cplx.setXYZ(xyz)
+                        cplx.property["r_i_glide_gscore"] = float(best["score"]["gscore"])
+                        cplx.property["r_i_glide_ecoul"] = float(best["score"]["ecoul"])
+                        cplx.property["r_i_glide_evdw"] = float(best["score"]["evdw"])
+                        cplx.property["r_i_docking_score"] = float(best["score"]["gscore"])
+                        cplx.property["r_psp_Prime_Energy"] = float(rc_item["prime_energy"])
+                        lig_final_records.append(
+                            {
+                                "entry": idx_r + 1,
+                                "ligand_title": lig_title,
+                                "complex_st": cplx,
+                                "r_i_glide_gscore": float(best["score"]["gscore"]),
+                                "r_i_glide_ecoul": float(best["score"]["ecoul"]),
+                                "r_i_glide_evdw": float(best["score"]["evdw"]),
+                                "r_psp_Prime_Energy": float(rc_item["prime_energy"]),
+                            }
+                        )
+                    best_g = min((r["r_i_glide_gscore"] for r in lig_final_records), default=0.0)
+                    stage_timings.append(
+                        (
+                            "GLIDE_DOCKING2_REDOCK",
+                            time.perf_counter() - ts,
+                            f"{tag}receptors={len(recs)} redocked={len(lig_final_records)} best_gscore={best_g:.2f}",
+                        )
+                    )
+                dock_stage_seen += 1
+
+            elif kind == "COMPILE_RESIDUE_LIST":
+                res_list_cutoff = float(p.get("DISTANCE_CUTOFF", "5.0"))
+                res_to_add = p.get("RESIDUES_TO_ADD", "")
+                res_to_omit = p.get("RESIDUES_TO_OMIT", "")
+                stage_timings.append(("COMPILE_RESIDUE_LIST", time.perf_counter() - ts, f"{tag}cutoff={res_list_cutoff}A"))
+
+            elif kind in ("PRIME_REFINEMENT", "PRIME_SIDECHAIN", "PRIME_MINIMIZATION"):
+                n_passes = int(p.get("NUMBER_OF_PASSES", "1"))
+                refine_bb = p.get("REFINE_BACKBONE", "no").lower() in ("yes", "true", "1")
+                if apo_complete is None:
+                    apo_complete = get_apo_receptor(receptor_full, first_binding_site)
+                if docked_poses:
+                    refined_complexes, _ = run_prime_refinement_batch_gpu(
+                        apo_complete,
+                        lig_st,
+                        docked_poses,
+                        distance_cutoff=res_list_cutoff,
+                        mutated_residues=mutated_residues,
+                        residues_to_add=res_to_add,
+                        residues_to_omit=res_to_omit,
+                        n_passes=n_passes,
+                        opls_version=default_opls,
+                        refine_backbone=refine_bb,
+                        device_id=device_id,
+                    )
+                else:
+                    refined_complexes = []
+                min_pe = min((x["prime_energy"] for x in refined_complexes), default=0.0)
+                stage_timings.append(
+                    (kind, time.perf_counter() - ts, f"{tag}complexes={len(refined_complexes)} min_PrimeE={min_pe:.2f}")
+                )
+
+            elif kind == "SORT_AND_FILTER":
+                keep_str = p.get("POSE_KEEP", "20#").strip()
+                refined_complexes.sort(key=lambda x: x["prime_energy"])
+                if refined_complexes:
+                    if keep_str.endswith("#"):
+                        k_max = int(keep_str[:-1])
+                        refined_complexes = refined_complexes[:k_max]
+                    else:
+                        ewin = float(keep_str)
+                        emin = refined_complexes[0]["prime_energy"]
+                        refined_complexes = [x for x in refined_complexes if (x["prime_energy"] - emin) <= ewin]
+                stage_timings.append(
+                    ("SORT_AND_FILTER", time.perf_counter() - ts, f"{tag}keep={keep_str} remaining={len(refined_complexes)}")
+                )
+
+            elif kind == "SCORING":
+                scoring_spec = stg
+
+        all_final_records.extend(lig_final_records)
+
+    if scoring_spec is not None:
+        ts = time.perf_counter()
+        p = scoring_spec.params
+        score_name = p.get("SCORE_NAME", "r_psp_IFDScore")
+        report_file = out_path / p.get("REPORT_FILE", "report.csv")
+        terms = scoring_spec.terms or [(1.0, "r_i_glide_gscore", 0), (0.05, "r_psp_Prime_Energy", 1)]
+
+        for rec in all_final_records:
+            sc = 0.0
+            for coeff, prop, _lvl in terms:
+                sc += coeff * float(rec.get(prop, rec["complex_st"].property.get(prop, 0.0)))
+            rec[score_name] = sc
+            rec["complex_st"].property[score_name] = sc
+
+        all_final_records.sort(key=lambda r: r[score_name])
+
+        with report_file.open("w", newline="") as fh:
+            writer = csv.writer(fh)
+            header = ["Entry", "Ligand", score_name] + [prop for _, prop, _ in terms] + ["File"]
+            writer.writerow(header)
+            for rank, rec in enumerate(all_final_records, 1):
+                row = [rank, rec.get("ligand_title", "ligand"), f"{rec[score_name]:.4f}"]
+                for _, prop, _ in terms:
+                    row.append(f"{rec[prop]:.4f}")
+                row.append(f"{jobname}-out.maegz")
+                writer.writerow(row)
+
+        out_maegz = out_path / f"{jobname}-out.maegz"
+        with structure.StructureWriter(str(out_maegz)) as writer:
+            for rec in all_final_records:
+                writer.append(rec["complex_st"])
+
+        best_msg = f"best_{score_name}={all_final_records[0][score_name]:.3f}" if all_final_records else "0"
+        stage_timings.append(("SCORING", time.perf_counter() - ts, f"scored={len(all_final_records)} {best_msg}"))
+
+    total_time = time.perf_counter() - t_start
+    return {
+        "jobname": jobname,
+        "total_time_s": total_time,
+        "stage_timings": stage_timings,
+        "records": all_final_records,
+        "out_dir": str(out_path),
+    }

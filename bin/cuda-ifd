@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+REPO_ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+if [ -z "${SCHRODINGER:-}" ]; then
+  for cand in \
+    /mnt/ligandpro/soft/drug_design/schrodinger-2026-2 \
+    /mnt/ligandpro/soft/drug_design/schrodinger
+  do
+    if [ -x "$cand/run" ]; then
+      export SCHRODINGER="$cand"
+      break
+    fi
+  done
+fi
+
+if [ -z "${SCHRODINGER:-}" ] || [ ! -x "$SCHRODINGER/run" ]; then
+  echo "cuda-ifd: SCHRODINGER not found. Export SCHRODINGER=/path/to/schrodinger." >&2
+  exit 1
+fi
+
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+export SCHRODINGER_FEATURE_FLAGS="${SCHRODINGER_FEATURE_FLAGS:--JOB_SERVER}"
+
+exec "$SCHRODINGER/run" python3 -m cuda_ifd.cli "$@"
