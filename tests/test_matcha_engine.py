@@ -1,4 +1,4 @@
-"""Unit tests for Matcha pose-generation engine, topology transfer, filtering, and hybrid merging."""
+"""Unit tests for Matcha 2.0.0 + GNINA pose-generation engine, topology transfer, and hybrid merging."""
 import tempfile
 from pathlib import Path
 import numpy as np
@@ -54,24 +54,17 @@ def _make_ethanol_structure() -> _MockStructure:
 def test_cli_and_inp_matcha_config():
     args = parse_schrodinger_args([
         "--hybrid",
-        "--matcha-samples", "32",
-        "--matcha-clash-policy", "strict",
+        "--matcha-samples", "40",
         "--matcha-blind",
-        "--hybrid-rmsd-dedup", "0.9",
-        "--hybrid-matcha-fraction", "0.6",
         "job.inp",
     ])
     assert args.dock_engine == "hybrid"
-    assert args.matcha_samples == 32
-    assert args.matcha_clash_policy == "strict"
+    assert args.matcha_samples == 40
     assert args.matcha_blind is True
-    assert abs(args.hybrid_rmsd_dedup - 0.9) < 1e-9
-    assert abs(args.hybrid_matcha_fraction - 0.6) < 1e-9
 
     inp_text = """INPUT_FILE /tmp/rec.mae
 DOCKING_ENGINE matcha
-MATCHA_SAMPLES 40
-MATCHA_CLASH_POLICY relaxed
+MATCHA_SAMPLES 48
 
 STAGE GLIDE_DOCKING2
   LIGAND_FILE /tmp/lig.mae
@@ -85,8 +78,7 @@ STAGE GLIDE_DOCKING2
     args_plain = parse_schrodinger_args([str(p)])
     cfg = parse_matcha_config_from_spec(spec, build_matcha_config(args_plain))
     assert cfg.engine == "matcha"
-    assert cfg.n_samples == 40
-    assert cfg.clash_policy == "relaxed"
+    assert cfg.n_samples == 48
 
     args_grid = parse_schrodinger_args(["--dock-engine", "grid", str(p)])
     cfg_grid = parse_matcha_config_from_spec(spec, build_matcha_config(args_grid))
@@ -116,10 +108,8 @@ def test_coordinate_transfer_rigid_and_scrambled_isomorphism():
 
     perm = [2, 0, 1]
     scrambled_coords = ((heavy_orig @ R.T) + t)[perm]
-    scrambled_elems = [8, 6, 6]
-    scrambled_bonds = [[1, 2, 1.0], [2, 0, 1.0]]
     transferred_iso = transfer_heavy_coords_to_maestro(
-        st, scrambled_coords, scrambled_elems, scrambled_bonds
+        st, scrambled_coords, [8, 6, 6], [[1, 2, 1.0], [2, 0, 1.0]]
     )
     assert np.allclose(transferred_iso, expected_full, atol=1e-6)
 
@@ -129,7 +119,7 @@ def test_coordinate_transfer_rigid_and_scrambled_isomorphism():
         assert abs(d_orig - d_new) < 1e-6
 
 
-def test_ifd_clash_policy_and_dedup():
+def test_ifd_ranking_and_dedup():
     st = _make_ethanol_structure()
     base_heavy = st.getXYZ()[:3]
     elems = [6, 6, 8]
@@ -142,26 +132,20 @@ def test_ifd_clash_policy_and_dedup():
         base_heavy + np.array([3.0, 0.0, 0.0]),
     ], axis=0)
     meta = [
-        {"error_estimate_0": 0.5, "pb_passed_count": 2, "not_far": True, "no_int_clash": True, "no_clash": False, "no_vol_clash": False, "buried_frac": 0.8, "intramol_valid": True},
-        {"error_estimate_0": 0.6, "pb_passed_count": 2, "not_far": True, "no_int_clash": True, "no_clash": False, "no_vol_clash": False, "buried_frac": 0.8, "intramol_valid": True},
-        {"error_estimate_0": 0.2, "pb_passed_count": 3, "not_far": True, "no_int_clash": False, "no_clash": True, "no_vol_clash": True, "buried_frac": 0.9, "intramol_valid": True},
-        {"error_estimate_0": 1.1, "pb_passed_count": 4, "not_far": True, "no_int_clash": True, "no_clash": True, "no_vol_clash": True, "buried_frac": 0.7, "intramol_valid": True},
+        {"ranking_score": -18.5, "cnn_score": 0.91, "minimized_affinity": -9.2, "pb_passed_count": 2, "not_far": True, "no_int_clash": True, "no_clash": False, "no_vol_clash": False, "buried_frac": 0.8, "intramol_valid": True},
+        {"ranking_score": -18.0, "cnn_score": 0.88, "minimized_affinity": -9.0, "pb_passed_count": 2, "not_far": True, "no_int_clash": True, "no_clash": False, "no_vol_clash": False, "buried_frac": 0.8, "intramol_valid": True},
+        {"ranking_score": -25.0, "cnn_score": 0.95, "minimized_affinity": -10.0, "pb_passed_count": 3, "not_far": True, "no_int_clash": False, "no_clash": True, "no_vol_clash": True, "buried_frac": 0.9, "intramol_valid": True},
+        {"ranking_score": -17.0, "cnn_score": 0.85, "minimized_affinity": -8.7, "pb_passed_count": 4, "not_far": True, "no_int_clash": True, "no_clash": True, "no_vol_clash": True, "buried_frac": 0.7, "intramol_valid": True},
     ]
 
-    relaxed, stats_r = filter_and_rank_matcha_poses(
-        st, meta, coords, elems, bonds, clash_policy="relaxed", max_poses=10, rmsd_dedup=0.5
+    kept, stats = filter_and_rank_matcha_poses(
+        st, meta, coords, elems, bonds, max_poses=10, rmsd_dedup=0.5
     )
-    assert len(relaxed) == 2
-    assert relaxed[0]["score"]["matcha_error"] == 0.5  # side-chain clash kept & ranked first
-    assert relaxed[1]["score"]["matcha_error"] == 1.1
-    assert relaxed[0]["score"]["pose_source"] == "matcha"
-    assert stats_r["n_pb4"] == 1
-
-    strict, _ = filter_and_rank_matcha_poses(
-        st, meta, coords, elems, bonds, clash_policy="strict", max_poses=10, rmsd_dedup=0.5
-    )
-    assert len(strict) == 1
-    assert strict[0]["score"]["matcha_error"] == 1.1
+    assert len(kept) == 2
+    assert kept[0]["score"]["matcha_score"] == -18.5
+    assert kept[1]["score"]["matcha_score"] == -17.0
+    assert kept[0]["score"]["pose_source"] == "matcha"
+    assert stats["n_pb4"] == 1
 
 
 def test_hybrid_pool_merge_and_dedup():
@@ -169,9 +153,9 @@ def test_hybrid_pool_merge_and_dedup():
     base = st.getXYZ()
 
     matcha_poses = [
-        {"coords": base + np.array([0.0, 0.0, 0.0]), "score": {"gscore": -9.5, "matcha_error": 0.5, "pose_source": "matcha"}},
-        {"coords": base + np.array([4.0, 0.0, 0.0]), "score": {"gscore": -8.8, "matcha_error": 1.2, "pose_source": "matcha"}},
-        {"coords": base + np.array([8.0, 0.0, 0.0]), "score": {"gscore": -8.0, "matcha_error": 2.0, "pose_source": "matcha"}},
+        {"coords": base + np.array([0.0, 0.0, 0.0]), "score": {"gscore": -9.5, "matcha_score": -18.5, "pose_source": "matcha"}},
+        {"coords": base + np.array([4.0, 0.0, 0.0]), "score": {"gscore": -8.8, "matcha_score": -16.2, "pose_source": "matcha"}},
+        {"coords": base + np.array([8.0, 0.0, 0.0]), "score": {"gscore": -8.0, "matcha_score": -14.0, "pose_source": "matcha"}},
     ]
     grid_poses = [
         {"coords": base + np.array([0.2, 0.0, 0.0]), "score": {"gscore": -10.2, "pose_source": "grid"}},
@@ -185,8 +169,6 @@ def test_hybrid_pool_merge_and_dedup():
     assert hstats["total"] == 4
     assert hstats["matcha_kept"] == 2
     assert hstats["grid_kept"] == 2
-    sources = [p["score"]["pose_source"] for p in merged]
-    assert sources.count("matcha") == 2 and sources.count("grid") == 2
 
 
 def test_runtime_autodiscovery():
@@ -195,14 +177,19 @@ def test_runtime_autodiscovery():
         (root / "venv" / "bin").mkdir(parents=True)
         py = root / "venv" / "bin" / "python"
         py.write_text("#!/bin/sh\n")
-        (root / "checkpoints" / "pipeline" / "stage1").mkdir(parents=True)
-        (root / "src" / "matcha").mkdir(parents=True)
-        (root / "src" / "matcha" / "cli.py").write_text("# mock\n")
+        (root / "checkpoints" / "matcha_pipeline" / "stage1").mkdir(parents=True)
+        (root / "checkpoints" / "matcha_pipeline" / "stage1" / "model.safetensors").write_bytes(b"0")
+        (root / "bin").mkdir(parents=True)
+        gnina = root / "bin" / "gnina"
+        gnina.write_text("#!/bin/sh\n")
+        (root / "src" / "matcha" / "scoring").mkdir(parents=True)
+        (root / "src" / "matcha" / "scoring" / "gnina_scorer.py").write_text("# mock\n")
         (root / "hf" / "hub" / "models--facebook--esm2_t12_35M_UR50D").mkdir(parents=True)
 
         rt = resolve_matcha_runtime(MatchaConfig(engine="matcha", matcha_dir=str(root)))
         assert rt.python_bin == py
         assert rt.checkpoints_dir == root / "checkpoints"
+        assert rt.gnina_bin == gnina
         assert rt.matcha_repo == root / "src"
         assert rt.hf_home == root / "hf"
 
@@ -210,8 +197,7 @@ def test_runtime_autodiscovery():
 if __name__ == "__main__":
     test_cli_and_inp_matcha_config()
     test_coordinate_transfer_rigid_and_scrambled_isomorphism()
-    test_ifd_clash_policy_and_dedup()
+    test_ifd_ranking_and_dedup()
     test_hybrid_pool_merge_and_dedup()
     test_runtime_autodiscovery()
-    print("ALL MATCHA ENGINE UNIT TESTS PASSED")
-
+    print("ALL MATCHA 2.0.0 ENGINE UNIT TESTS PASSED")

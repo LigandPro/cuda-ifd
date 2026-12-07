@@ -48,24 +48,15 @@ CUDA-IFD Extensions:
 Matcha / Hybrid Pose Generation:
   --dock-engine <mode>    grid | matcha | hybrid (default: grid).
                           grid   = classic GPU 3D-grid conformational search (65k poses).
-                          matcha = isolated Matcha Riemannian flow matching on intact receptor
+                          matcha = Matcha 2.0.0 + GNINA scoring/minimization on intact receptor
                                    followed by GPU flexible pocket refinement.
-                          hybrid = merges Matcha and GPU grid pose pools (RMSD-deduplicated)
+                          hybrid = merges Matcha 2.0.0 + GNINA and GPU grid pose pools
                                    before GPU flexible pocket refinement.
   --matcha                Shorthand for --dock-engine matcha.
   --hybrid                Shorthand for --dock-engine hybrid.
   --matcha-dir <path>     Matcha installation root (auto-detects /mnt/ligandpro/soft/drug_design/matcha).
-  --matcha-python <path>  Explicit Python executable inside Matcha's PyTorch/CUDA venv.
-  --matcha-checkpoints <p> Explicit Matcha checkpoints directory containing pipeline/stage1.
-  --matcha-samples <N>    Poses sampled per ligand by Matcha (default: 20).
-  --matcha-clash-policy <p> relaxed | strict | none (default: relaxed for IFD).
-                          relaxed = strict intramolecular validity, allows minor protein-ligand
-                                    side-chain clashes to be resolved by GPU PRIME_REFINEMENT.
+  --matcha-samples <N>    Poses sampled per ligand by Matcha 2.0.0 (default: 40).
   --matcha-blind          Run blind whole-protein docking in Matcha (ignore box center).
-  --matcha-cache-dir <d>  Persistent ESM-2 receptor embedding cache directory.
-  --hybrid-rmsd-dedup <A> Heavy-atom RMSD dedup threshold when merging hybrid pools (default: 0.75).
-  --hybrid-matcha-fraction <f> Target Matcha share in hybrid pool, 0..1 (default: 0.5).
-  --keep-matcha-workdir   Keep Matcha temporary work directory for inspection.
 """
 
 
@@ -79,15 +70,8 @@ class CLIArgs:
     strict_opls: bool = False
     dock_engine: str | None = None
     matcha_dir: str | None = None
-    matcha_python: str | None = None
-    matcha_checkpoints: str | None = None
-    matcha_cache_dir: str | None = None
     matcha_samples: int | None = None
-    matcha_clash_policy: str | None = None
     matcha_blind: bool = False
-    hybrid_rmsd_dedup: float | None = None
-    hybrid_matcha_fraction: float | None = None
-    keep_matcha_workdir: bool = False
     jobname: str | None = None
     n_glide_cpus: int | None = None
     n_prime_cpus: int | None = None
@@ -116,13 +100,7 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-out_dir", "--out-dir", "--out_dir",
         "-dock_engine", "--dock-engine", "--dock_engine", "--engine",
         "--matcha-dir", "--matcha_dir",
-        "--matcha-python", "--matcha_python",
-        "--matcha-checkpoints", "--matcha_checkpoints",
-        "--matcha-cache-dir", "--matcha_cache_dir",
         "--matcha-samples", "--matcha_samples",
-        "--matcha-clash-policy", "--matcha_clash_policy",
-        "--hybrid-rmsd-dedup", "--hybrid_rmsd_dedup",
-        "--hybrid-matcha-fraction", "--hybrid_matcha_fraction",
     }
     bool_flags = {
         "-remove_workdir", "--remove-workdir",
@@ -141,7 +119,6 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-matcha", "--matcha",
         "-hybrid", "--hybrid",
         "--matcha-blind", "--matcha_blind",
-        "--keep-matcha-workdir", "--keep_matcha_workdir",
     }
 
     i = 0
@@ -184,24 +161,8 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 res.dock_engine = val.lower()
             elif low in ("--matcha-dir", "--matcha_dir"):
                 res.matcha_dir = val
-            elif low in ("--matcha-python", "--matcha_python"):
-                res.matcha_python = val
-            elif low in ("--matcha-checkpoints", "--matcha_checkpoints"):
-                res.matcha_checkpoints = val
-            elif low in ("--matcha-cache-dir", "--matcha_cache_dir"):
-                res.matcha_cache_dir = val
             elif low in ("--matcha-samples", "--matcha_samples"):
                 res.matcha_samples = max(1, int(val))
-            elif low in ("--matcha-clash-policy", "--matcha_clash_policy"):
-                if val.lower() not in ("relaxed", "strict", "none"):
-                    raise SystemExit(
-                        f"cuda-ifd: invalid --matcha-clash-policy {val!r} (expected relaxed|strict|none)"
-                    )
-                res.matcha_clash_policy = val.lower()
-            elif low in ("--hybrid-rmsd-dedup", "--hybrid_rmsd_dedup"):
-                res.hybrid_rmsd_dedup = float(val)
-            elif low in ("--hybrid-matcha-fraction", "--hybrid_matcha_fraction"):
-                res.hybrid_matcha_fraction = float(val)
             elif low in ("-out_dir", "--out-dir", "--out_dir"):
                 res.out_dir = val
             elif low in ("-jobname", "--jobname"):
@@ -233,8 +194,6 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 res.dock_engine = "hybrid"
             elif low in ("--matcha-blind", "--matcha_blind"):
                 res.matcha_blind = True
-            elif low in ("--keep-matcha-workdir", "--keep_matcha_workdir"):
-                res.keep_matcha_workdir = True
             else:
                 res.compat_flags[low.lstrip("-")] = True
             i += 1
@@ -255,15 +214,8 @@ def build_matcha_config(args: CLIArgs):
     return MatchaConfig(
         engine=args.dock_engine,
         matcha_dir=args.matcha_dir,
-        matcha_python=args.matcha_python,
-        checkpoints_dir=args.matcha_checkpoints,
-        cache_dir=args.matcha_cache_dir,
         n_samples=args.matcha_samples,
-        clash_policy=args.matcha_clash_policy,
         blind=True if args.matcha_blind else None,
-        hybrid_rmsd_dedup=args.hybrid_rmsd_dedup,
-        hybrid_matcha_fraction=args.hybrid_matcha_fraction,
-        keep_workdir=args.keep_matcha_workdir,
     )
 
 
@@ -307,7 +259,7 @@ def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg
             if lig_file is None or not lig_file.exists() or not rec_path.exists():
                 continue
             first_bs = first_bs or "ligand :400"
-            gkey = (str(rec_path), pprep_rmsd, first_bs, eff_cfg.clash_policy, eff_cfg.blind, eff_cfg.n_samples)
+            gkey = (str(rec_path), pprep_rmsd, first_bs, eff_cfg.blind, eff_cfg.n_samples)
             groups.setdefault(gkey, []).append(
                 {
                     "inp_key": str(p.resolve()),

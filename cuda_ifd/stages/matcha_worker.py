@@ -1,11 +1,4 @@
-"""Isolated Matcha batch worker executed inside Matcha's PyTorch/CUDA venv.
-
-Reads a JSON job specification, reuses or builds a persistent disk cache of
-ESM-2 embeddings for the single target receptor, runs Matcha's 3-stage
-Riemannian flow matching + scoring + fast PoseBusters filters once across the
-entire ligand batch, and emits compact JSON metadata plus an NPZ coordinate
-archive before exiting so PyTorch releases all GPU memory cleanly.
-"""
+"""Isolated Matcha 2.0.0 + GNINA batch worker executed inside Matcha's PyTorch/CUDA venv."""
 from __future__ import annotations
 
 import argparse
@@ -45,7 +38,6 @@ def _compute_or_load_receptor_esm(
     conf: Any,
     cache_dir: Path,
 ) -> tuple[bool, float]:
-    """Compute or reuse cached ESM-2 embeddings for one receptor across all ligands."""
     import torch
     from deli import save_json
     from transformers import AutoModelForMaskedLM, AutoTokenizer
@@ -110,45 +102,55 @@ def _compute_or_load_receptor_esm(
             id2seq[k] = seq
             emb_dict[k] = emb
 
-    seq_path = get_sequences_path("any_conf", conf)
-    emb_path = get_esm_embeddings_path("any_conf", conf)
-    save_json(id2seq, seq_path)
-    torch.save(emb_dict, emb_path)
+    save_json(id2seq, get_sequences_path("any_conf", conf))
+    torch.save(emb_dict, get_esm_embeddings_path("any_conf", conf))
     return cache_hit, time.perf_counter() - t0
 
 
-def _check_intramol_geometry(orig_mol: Any, coords: np.ndarray) -> tuple[bool, float, float]:
-    """Verify bonded heavy-atom lengths and absence of collapsed non-bonded heavy pairs."""
-    n = int(orig_mol.GetNumAtoms())
-    if coords.shape != (n, 3) or not np.all(np.isfinite(coords)):
-        return False, 0.0, 0.0
+def _extract_heavy_from_mol(mol: Any) -> tuple[np.ndarray, list[int], list[list[Any]]]:
+    conf = mol.GetConformer()
+    heavy_old_to_new: dict[int, int] = {}
+    heavy_elements: list[int] = []
+    coords_list: list[list[float]] = []
+    for atom in mol.GetAtoms():
+        z = int(atom.GetAtomicNum())
+        if z > 1:
+            idx = atom.GetIdx()
+            heavy_old_to_new[idx] = len(heavy_elements)
+            heavy_elements.append(z)
+            p = conf.GetAtomPosition(idx)
+            coords_list.append([float(p.x), float(p.y), float(p.z)])
 
+    heavy_bonds: list[list[Any]] = []
+    for bond in mol.GetBonds():
+        a = heavy_old_to_new.get(bond.GetBeginAtomIdx())
+        b = heavy_old_to_new.get(bond.GetEndAtomIdx())
+        if a is not None and b is not None and a != b:
+            heavy_bonds.append([a, b, float(bond.GetBondTypeAsDouble())])
+
+    return np.asarray(coords_list, dtype=np.float64), heavy_elements, heavy_bonds
+
+
+def _check_intramol_geometry(coords: np.ndarray, heavy_bonds: list[list[Any]]) -> bool:
+    n = coords.shape[0]
+    if n == 0 or not np.all(np.isfinite(coords)):
+        return False
     bonded: set[tuple[int, int]] = set()
-    max_bond_err = 0.0
-    for bond in orig_mol.GetBonds():
-        i = bond.GetBeginAtomIdx()
-        j = bond.GetEndAtomIdx()
+    for bond in heavy_bonds:
+        i, j = int(bond[0]), int(bond[1])
         a, b = (i, j) if i < j else (j, i)
         bonded.add((a, b))
         d = float(np.linalg.norm(coords[i] - coords[j]))
         if d < 0.70 or d > 2.85:
-            return False, d, 0.0
-        max_bond_err = max(max_bond_err, d)
-
-    min_nonbond = 99.0
+            return False
     if n > 1:
         diff = coords[:, None, :] - coords[None, :, :]
         dist = np.linalg.norm(diff, axis=-1)
         for i in range(n):
             for j in range(i + 1, n):
-                if (i, j) in bonded:
-                    continue
-                if dist[i, j] < min_nonbond:
-                    min_nonbond = float(dist[i, j])
-        if min_nonbond < 0.75:
-            return False, max_bond_err, min_nonbond
-
-    return True, max_bond_err, min_nonbond
+                if (i, j) not in bonded and dist[i, j] < 0.75:
+                    return False
+    return True
 
 
 def run_worker(spec_path: Path) -> None:
@@ -160,19 +162,18 @@ def run_worker(spec_path: Path) -> None:
     from omegaconf import OmegaConf
     from rdkit import Chem
     from matcha.cli import DEFAULT_CONF
-    from matcha.utils.inference_utils import run_inference_pipeline, compute_fast_filters
+    from matcha.scoring import create_scorer, get_composite_score
+    from matcha.utils.inference_utils import compute_fast_filters_from_sdf, run_v2_inference_pipeline
 
     receptor_pdb = Path(spec["receptor_pdb"]).resolve()
     checkpoints_dir = Path(spec["checkpoints_dir"]).resolve()
+    gnina_bin = str(spec["gnina_bin"])
     work_dir = Path(spec["work_dir"]).resolve()
     cache_dir = Path(spec["cache_dir"]).resolve()
     out_json = Path(spec["out_json"]).resolve()
     out_npz = Path(spec["out_npz"]).resolve()
 
-    n_samples = int(spec.get("n_samples", 20))
-    docking_batch_limit = int(spec.get("docking_batch_limit", 15000))
-    scoring_batch_size = int(spec.get("scoring_batch_size", 4))
-    num_workers = int(spec.get("num_workers", 4))
+    n_samples = int(spec.get("n_samples", 40))
     blind = bool(spec.get("blind", False))
     ligands = list(spec["ligands"])
     run_name = str(spec.get("run_name", "cuda_ifd_matcha"))
@@ -197,8 +198,7 @@ def run_worker(spec_path: Path) -> None:
             except OSError:
                 shutil.copyfile(receptor_pdb, prot_dst)
 
-        lig_dst = sample_dir / f"{uid}_ligand.sdf"
-        shutil.copyfile(sdf_src, lig_dst)
+        shutil.copyfile(sdf_src, sample_dir / f"{uid}_ligand.sdf")
         molecule_uids.append(uid)
 
         center = item.get("box_center")
@@ -225,6 +225,7 @@ def run_worker(spec_path: Path) -> None:
             "data_folder": str(work_dir / "data"),
             "inference_results_folder": str(work_dir / "runs"),
             "checkpoints_folder": str(checkpoints_dir),
+            "results_folder": str(checkpoints_dir),
             "any_data_dir": str(dataset_dir),
         },
     )
@@ -234,60 +235,92 @@ def run_worker(spec_path: Path) -> None:
     )
 
     t_inf = time.perf_counter()
-    run_inference_pipeline(
+    run_v2_inference_pipeline(
         copy.deepcopy(conf),
         run_name,
         n_samples,
-        pocket_centers_filename,
-        docking_batch_limit=docking_batch_limit,
-        scoring_batch_size=scoring_batch_size,
-        num_workers=num_workers,
+        pocket_centers_filename=pocket_centers_filename,
+        docking_batch_limit=15000,
+        num_workers=4,
     )
     inf_time_s = time.perf_counter() - t_inf
 
+    preds_root = Path(conf.inference_results_folder) / run_name / "any_conf"
+    sdf_raw_dir = preds_root / "sdf_predictions"
+    sdf_min_dir = preds_root / "minimized_sdf_predictions"
+
+    t_gnina = time.perf_counter()
+    scorer = create_scorer("gnina", scorer_path=gnina_bin, minimize=True)
+    scorer.score_poses(
+        str(receptor_pdb),
+        str(sdf_raw_dir),
+        str(sdf_min_dir),
+        device=0,
+        workers=min(4, max(1, len(molecule_uids))),
+    )
+    gnina_time_s = time.perf_counter() - t_gnina
+
     t_flt = time.perf_counter()
-    compute_fast_filters(conf, run_name, n_samples)
+    compute_fast_filters_from_sdf(conf, run_name, sdf_type="minimized", n_preds_to_use=n_samples)
     flt_time_s = time.perf_counter() - t_flt
 
-    fast_metrics_path = Path(conf.inference_results_folder) / run_name / "any_conf_final_preds_fast_metrics.npy"
-    metrics = np.load(fast_metrics_path, allow_pickle=True).item()
+    filters_path = preds_root / "filters_results_minimized.json"
+    pb_filters: dict[str, Any] = json.loads(filters_path.read_text()) if filters_path.exists() else {}
 
     npz_arrays: dict[str, np.ndarray] = {}
     results_by_uid: dict[str, Any] = {}
 
     for uid in molecule_uids:
-        mkey = f"{uid}_mol0" if f"{uid}_mol0" in metrics else uid
-        if mkey not in metrics:
-            results_by_uid[uid] = {"error": f"No Matcha predictions returned for {uid}", "samples": []}
+        sdf_path = sdf_min_dir / f"{uid}.sdf"
+        if not sdf_path.exists():
+            sdf_path = sdf_raw_dir / f"{uid}.sdf"
+        if not sdf_path.exists():
+            results_by_uid[uid] = {"error": f"Missing SDF output for {uid}", "samples": []}
             continue
 
-        mdata = metrics[mkey]
-        orig_mol = mdata["orig_mol"]
-        heavy_elements = [int(a.GetAtomicNum()) for a in orig_mol.GetAtoms()]
-        heavy_bonds = [
-            [int(b.GetBeginAtomIdx()), int(b.GetEndAtomIdx()), float(b.GetBondTypeAsDouble())]
-            for b in orig_mol.GetBonds()
-        ]
+        suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
+        mols = [m for m in suppl if m is not None]
+        fdata = pb_filters.get(uid, {})
 
+        heavy_elements: list[int] = []
+        heavy_bonds: list[list[Any]] = []
         samples_out = []
         coord_stack = []
-        for s_idx, sm in enumerate(mdata["sample_metrics"]):
-            pos = np.asarray(sm["pred_pos"], dtype=np.float64)
-            err = float(sm.get("error_estimate_0", float("inf")))
-            pb_count = int(sm.get("posebusters_filters_passed_count_fast", 0))
-            pb_raw = sm.get("posebusters_filters_fast", [])
-            not_far = bool(pb_raw[0]) if len(pb_raw) > 0 else True
-            no_int_clash = bool(pb_raw[1]) if len(pb_raw) > 1 else True
-            no_clash = bool(pb_raw[2]) if len(pb_raw) > 2 else True
-            no_vol_clash = bool(pb_raw[3]) if len(pb_raw) > 3 else True
-            buried_frac = float(pb_raw[4]) if len(pb_raw) > 4 else 0.0
-            intramol_ok, max_bond, min_nb = _check_intramol_geometry(orig_mol, pos)
+
+        for s_idx, mol in enumerate(mols):
+            pos, elems, bonds = _extract_heavy_from_mol(mol)
+            if not heavy_elements:
+                heavy_elements = elems
+                heavy_bonds = bonds
+            if len(elems) != len(heavy_elements):
+                continue
+
+            try:
+                gnina_score = float(get_composite_score(mol))
+            except Exception:
+                gnina_score = float("inf")
+            cnn_score = float(mol.GetProp("CNNscore")) if mol.HasProp("CNNscore") else 0.0
+            min_aff = float(mol.GetProp("minimizedAffinity")) if mol.HasProp("minimizedAffinity") else 0.0
+
+            def _fget(key: str, default: Any) -> Any:
+                arr = fdata.get(key, [])
+                return arr[s_idx] if s_idx < len(arr) else default
+
+            pb_count = int(_fget("posebusters_filters_passed_count_fast", 0))
+            not_far = bool(_fget("not_too_far_away", True))
+            no_int_clash = bool(_fget("no_internal_clash", True))
+            no_clash = bool(_fget("no_clashes", True))
+            no_vol_clash = bool(_fget("no_volume_clash", True))
+            buried_frac = float(_fget("is_buried_fraction", 0.0))
+            intramol_ok = _check_intramol_geometry(pos, bonds)
 
             coord_stack.append(pos)
             samples_out.append(
                 {
                     "sample_idx": s_idx,
-                    "error_estimate_0": err,
+                    "ranking_score": gnina_score,
+                    "cnn_score": cnn_score,
+                    "minimized_affinity": min_aff,
                     "pb_passed_count": pb_count,
                     "not_far": not_far,
                     "no_int_clash": no_int_clash,
@@ -295,8 +328,6 @@ def run_worker(spec_path: Path) -> None:
                     "no_vol_clash": no_vol_clash,
                     "buried_frac": buried_frac,
                     "intramol_valid": intramol_ok,
-                    "max_bond_len": max_bond,
-                    "min_nonbond_dist": min_nb,
                 }
             )
 
@@ -313,6 +344,7 @@ def run_worker(spec_path: Path) -> None:
         "esm_cache_hit": esm_cache_hit,
         "esm_time_s": esm_time_s,
         "inference_time_s": inf_time_s,
+        "gnina_time_s": gnina_time_s,
         "filter_time_s": flt_time_s,
         "total_time_s": time.perf_counter() - t_total,
         "blind": blind or (not any_center),
@@ -328,7 +360,7 @@ def run_worker(spec_path: Path) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Isolated Matcha batch worker for CUDA-IFD")
+    ap = argparse.ArgumentParser(description="Isolated Matcha 2.0.0 + GNINA batch worker for CUDA-IFD")
     ap.add_argument("--spec", required=True, type=Path)
     args = ap.parse_args()
     run_worker(args.spec)
@@ -336,4 +368,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
