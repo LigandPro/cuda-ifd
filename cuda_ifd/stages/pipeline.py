@@ -29,6 +29,12 @@ from cuda_ifd.stages.flex_trim import (
     run_trim_sidechains_stage,
     run_vdw_scaling_stage,
 )
+from cuda_ifd.stages.matcha_engine import (
+    MatchaConfig,
+    merge_hybrid_pose_pools,
+    parse_matcha_config_from_spec,
+    run_matcha_batch,
+)
 from cuda_ifd.stages.membrane import MembraneSpec, detect_membrane_spec
 from cuda_ifd.stages.pprep import run_pprep_stage
 from cuda_ifd.stages.prime_refine import run_prime_refinement_batch_gpu
@@ -60,6 +66,17 @@ def _extract_cocrystal_ligand(receptor_st, binding_site: str):
     return receptor_st.extract(idxs) if idxs else None
 
 
+def _attach_pose_provenance(cplx, init_score: dict, include_props: bool) -> tuple[str, float | None]:
+    pose_src = str(init_score.get("pose_source", "grid"))
+    m_err = init_score.get("matcha_error")
+    if include_props or pose_src != "grid":
+        cplx.property["s_ifd_pose_source"] = pose_src
+        if m_err is not None:
+            cplx.property["r_matcha_error_estimate"] = float(m_err)
+            cplx.property["i_matcha_pb_passed"] = int(init_score.get("matcha_pb_count", 0))
+    return pose_src, (float(m_err) if m_err is not None else None)
+
+
 def run_ifd_pipeline(
     inp_path: str,
     out_dir: str | None = None,
@@ -70,8 +87,11 @@ def run_ifd_pipeline(
     scoring_mode: str = "auto",
     n_prime_cpus: int | None = None,
     n_glide_cpus: int | None = None,
+    matcha_config: MatchaConfig | None = None,
+    precomputed_matcha_poses: dict[int, tuple[list[dict], dict]] | None = None,
+    debug: bool = False,
 ):
-    """Run Standard/Extended/Membrane/Constrained/Covalent IFD on GPU with optional exact OPLS4 scoring.
+    """Run Standard/Extended/Membrane/Constrained/Covalent IFD on GPU with optional Matcha & exact OPLS4 scoring.
 
     scoring_mode:
       - "auto"  : uses official Schrodinger prime ENERGY + glide mininplace when .inp requests OPLS4/OPLS3e,
@@ -127,7 +147,7 @@ def run_ifd_pipeline(
     per_atom_scale = None
     mutated_residues: list[str] = []
     stage_timings: list[tuple[str, float, str]] = []
-    first_binding_site = "ligand :400"
+    first_binding_site: str | None = None
 
     for stg in prep_stages:
         ts = time.perf_counter()
@@ -145,8 +165,9 @@ def run_ifd_pipeline(
             )
 
         elif kind == "TRIM_SIDECHAINS":
-            bs = p.get("BINDING_SITE", first_binding_site)
-            first_binding_site = bs
+            bs = p.get("BINDING_SITE") or first_binding_site or "ligand :400"
+            if first_binding_site is None:
+                first_binding_site = bs
             max_res = int(p["MAX_RESIDUES"]) if "MAX_RESIDUES" in p else None
             receptor_dock, mutated_residues = run_trim_sidechains_stage(
                 receptor_full,
@@ -160,16 +181,18 @@ def run_ifd_pipeline(
             stage_timings.append(("TRIM_SIDECHAINS", time.perf_counter() - ts, f"trimmed={mutated_residues}"))
 
         elif kind == "VDW_SCALING":
-            bs = p.get("BINDING_SITE", first_binding_site)
-            first_binding_site = bs
+            bs = p.get("BINDING_SITE") or first_binding_site or "ligand :400"
+            if first_binding_site is None:
+                first_binding_site = bs
             per_atom_scale, scaled_res = run_vdw_scaling_stage(
                 receptor_full, bs, sa_cutoff=float(p.get("SA_CUTOFF", "20.0")), device_id=device_id
             )
             stage_timings.append(("VDW_SCALING", time.perf_counter() - ts, f"scaled_residues={len(scaled_res)}"))
 
         elif kind == "PREDICT_FLEXIBILITY":
-            bs = p.get("BINDING_SITE", first_binding_site)
-            first_binding_site = bs
+            bs = p.get("BINDING_SITE") or first_binding_site or "ligand :400"
+            if first_binding_site is None:
+                first_binding_site = bs
             apo_complete, apo_short, apo_long, short_r, long_r = run_predict_flexibility_stage(
                 receptor_full,
                 bs,
@@ -192,15 +215,91 @@ def run_ifd_pipeline(
         if "LIGAND_FILE" in stg.params and lig_file is None:
             lig_file = _resolve_path(spec.base_dir, stg.params["LIGAND_FILE"])
             ligands_to_dock = stg.params.get("LIGANDS_TO_DOCK", "all")
-        if "BINDING_SITE" in stg.params and first_binding_site == "ligand :400":
+        if "BINDING_SITE" in stg.params and first_binding_site is None:
             first_binding_site = stg.params["BINDING_SITE"]
+    first_binding_site = first_binding_site or "ligand :400"
 
     lig_list = _select_ligands(lig_file, ligands_to_dock) if lig_file else [None]
-    cocrystal_ref_lig = _extract_cocrystal_ligand(receptor_full, first_binding_site)
+    eff_matcha = parse_matcha_config_from_spec(spec, matcha_config)
+    dock_engine = eff_matcha.engine
+    try:
+        cocrystal_ref_lig = _extract_cocrystal_ligand(receptor_full, first_binding_site)
+    except Exception:
+        cocrystal_ref_lig = None
 
     cached_apo_dock = None
     cached_rec_cff = None
     cached_box_center = None
+
+    initial_n_poses = 20
+    for stg in lig_stages:
+        if stg.kind == "INITIAL_DOCKING":
+            initial_n_poses = 40
+            break
+        if stg.kind in ("GLIDE_DOCKING2", "COVALENT_DOCKING", "COVDOCK"):
+            initial_n_poses = int(stg.params.get("DOCKING_POSES_PER_LIG", "20"))
+            break
+
+    matcha_poses_by_idx: dict[int, tuple[list[dict], dict]] = {}
+    if dock_engine in ("matcha", "hybrid"):
+        if apo_complete is None:
+            try:
+                apo_complete = get_apo_receptor(receptor_full, first_binding_site)
+            except Exception:
+                apo_complete = receptor_full.copy()
+        if not eff_matcha.blind and cached_box_center is None:
+            try:
+                site_xyz, _ = parse_binding_site_coords(receptor_full, first_binding_site)
+                if site_xyz is not None and len(site_xyz) > 0:
+                    cached_box_center = site_xyz.mean(axis=0)
+            except Exception:
+                cached_box_center = None
+
+        if precomputed_matcha_poses is not None:
+            matcha_poses_by_idx = dict(precomputed_matcha_poses)
+            stage_timings.append(
+                (
+                    "MATCHA_BATCH",
+                    0.0,
+                    f"reused precomputed poses for {len(matcha_poses_by_idx)} ligand(s) (engine={dock_engine})",
+                )
+            )
+        else:
+            batch_items = []
+            for idx_l, l_st in enumerate(lig_list):
+                if l_st is None:
+                    continue
+                batch_items.append(
+                    {
+                        "uid": f"lig_{idx_l:04d}",
+                        "lig_st": l_st,
+                        "box_center": None if eff_matcha.blind else cached_box_center,
+                        "max_poses": max(initial_n_poses, eff_matcha.n_samples),
+                    }
+                )
+            m_res, m_meta = run_matcha_batch(
+                apo_complete,
+                batch_items,
+                eff_matcha,
+                device_id=device_id,
+                max_poses_per_lig=max(initial_n_poses, eff_matcha.n_samples),
+                debug=debug,
+            )
+            for idx_l in range(len(lig_list)):
+                uid = f"lig_{idx_l:04d}"
+                if uid in m_res:
+                    matcha_poses_by_idx[idx_l] = m_res[uid]
+            cache_lbl = "hit" if m_meta.get("esm_cache_hit") else "miss"
+            blind_lbl = " blind" if m_meta.get("blind") else ""
+            stage_timings.append(
+                (
+                    "MATCHA_BATCH",
+                    m_meta.get("wall_time_s", 0.0),
+                    f"ligands={len(batch_items)} samples={m_meta.get('n_samples', eff_matcha.n_samples)} "
+                    f"esm_cache={cache_lbl}({m_meta.get('esm_time_s', 0.0):.2f}s) "
+                    f"inf={m_meta.get('inference_time_s', 0.0):.2f}s policy={eff_matcha.clash_policy}{blind_lbl}",
+                )
+            )
 
     all_final_records: list[dict] = []
     scoring_spec = None
@@ -231,34 +330,87 @@ def run_ifd_pipeline(
             if kind == "INITIAL_DOCKING":
                 bs = p.get("BINDING_SITE", first_binding_site)
                 cons_cfg = parse_constraints_from_stage(p, spec.base_dir)
-                if cached_box_center is None:
-                    site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
-                    cached_box_center = site_xyz.mean(axis=0)
+                if cached_box_center is None and not (dock_engine == "matcha" and eff_matcha.blind):
+                    try:
+                        site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
+                        cached_box_center = site_xyz.mean(axis=0)
+                    except Exception:
+                        if dock_engine != "matcha":
+                            raise
                 if apo_complete is None:
                     apo_complete = get_apo_receptor(receptor_full, bs)
                 apo_mut = apo_long if apo_long is not None else apo_complete
                 variants = [v.strip() for v in p.get("VARIANTS_TO_RUN", "A,B,C,D,E,F,G").split(",") if v.strip()]
-                docked_poses = run_extended_initial_docking_gpu(
-                    apo_complete,
-                    apo_mut,
-                    per_atom_scale,
-                    cached_box_center,
-                    lig_st,
-                    lig_cff,
-                    variants=variants,
-                    inner_box=float(p.get("INNERBOX", "10.0")),
-                    opls_version=gpu_opls,
-                    max_total_poses=40,
-                    device_id=device_id,
-                )
-                if cons_cfg.is_active():
-                    docked_poses = evaluate_and_filter_poses_with_constraints(
-                        docked_poses, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                max_ext_poses = 40
+
+                m_poses_raw, m_stats = matcha_poses_by_idx.get(lig_idx, ([], {}))
+                if dock_engine == "matcha":
+                    docked_poses = list(m_poses_raw)
+                    if cons_cfg.is_active():
+                        docked_poses = evaluate_and_filter_poses_with_constraints(
+                            docked_poses, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                        )
+                    docked_poses = docked_poses[:max_ext_poses]
+                    stage_timings.append(
+                        (
+                            "INITIAL_DOCKING_MATCHA",
+                            time.perf_counter() - ts,
+                            f"{tag}poses={len(docked_poses)} pb4={m_stats.get('n_pb4', 0)}/{m_stats.get('n_raw', 0)} "
+                            f"best_score={m_stats.get('best_error', 0.0):.3f}",
+                        )
                     )
+                else:
+                    grid_poses = run_extended_initial_docking_gpu(
+                        apo_complete,
+                        apo_mut,
+                        per_atom_scale,
+                        cached_box_center,
+                        lig_st,
+                        lig_cff,
+                        variants=variants,
+                        inner_box=float(p.get("INNERBOX", "10.0")),
+                        opls_version=gpu_opls,
+                        max_total_poses=max_ext_poses,
+                        device_id=device_id,
+                    )
+                    for gp in grid_poses:
+                        gp["score"]["pose_source"] = "grid"
+                    if cons_cfg.is_active():
+                        grid_poses = evaluate_and_filter_poses_with_constraints(
+                            grid_poses, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                        )
+                    if dock_engine == "hybrid":
+                        m_filt = list(m_poses_raw)
+                        if cons_cfg.is_active():
+                            m_filt = evaluate_and_filter_poses_with_constraints(
+                                m_filt, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                            )
+                        docked_poses, h_stats = merge_hybrid_pose_pools(
+                            m_filt,
+                            grid_poses,
+                            lig_st,
+                            max_poses=max_ext_poses,
+                            rmsd_dedup=eff_matcha.hybrid_rmsd_dedup,
+                            matcha_fraction=eff_matcha.hybrid_matcha_fraction,
+                        )
+                        stage_timings.append(
+                            (
+                                "INITIAL_DOCKING_HYBRID",
+                                time.perf_counter() - ts,
+                                f"{tag}variants={','.join(variants)} poses={len(docked_poses)} "
+                                f"(matcha={h_stats['matcha_kept']} grid={h_stats['grid_kept']})",
+                            )
+                        )
+                    else:
+                        docked_poses = grid_poses
+                        stage_timings.append(
+                            (
+                                "INITIAL_DOCKING",
+                                time.perf_counter() - ts,
+                                f"{tag}variants={','.join(variants)} poses={len(docked_poses)}",
+                            )
+                        )
                 dock_stage_seen += 1
-                stage_timings.append(
-                    ("INITIAL_DOCKING", time.perf_counter() - ts, f"{tag}variants={','.join(variants)} poses={len(docked_poses)}")
-                )
 
             elif kind in ("GLIDE_DOCKING2", "COVALENT_DOCKING", "COVDOCK"):
                 cons_cfg = parse_constraints_from_stage(p, spec.base_dir)
@@ -277,58 +429,122 @@ def run_ifd_pipeline(
 
                 if dock_stage_seen == 0:
                     bs = p.get("BINDING_SITE", first_binding_site)
-                    if cached_box_center is None:
-                        site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
-                        cached_box_center = site_xyz.mean(axis=0)
+                    if cached_box_center is None and not (dock_engine == "matcha" and eff_matcha.blind):
+                        try:
+                            site_xyz, _ = parse_binding_site_coords(receptor_full, bs)
+                            cached_box_center = site_xyz.mean(axis=0)
+                        except Exception:
+                            if dock_engine != "matcha":
+                                raise
                     if cached_apo_dock is None:
-                        cached_apo_dock = get_apo_receptor(receptor_dock, bs)
-                        apo_complete = get_apo_receptor(receptor_full, bs)
-                        cached_rec_cff, _, _ = extract_opls_from_structure(
-                            cached_apo_dock, gpu_opls, assign_vsgb=False
-                        )
-                    docked_poses = run_glide_docking_batch_gpu(
-                        [cached_apo_dock],
-                        [cached_rec_cff],
-                        [cached_box_center],
-                        lig_st,
-                        lig_cff,
-                        inner_box=inner_box,
-                        outer_box=28.0,
-                        recep_vscale=r_vscale,
-                        recep_ccut=r_ccut,
-                        lig_vscale=l_vscale,
-                        lig_ccut=l_ccut,
-                        cv_cutoff=cv_cut,
-                        n_out_poses=max(n_poses, 30 if (cons_cfg.is_active() or active_cov_spec.enabled) else n_poses),
-                        n_init_poses=65536,
-                        n_refine_poses=768,
-                        min_steps=120,
-                        rmsd_dedup=0.6,
-                        seed=42 + lig_idx * 97,
-                        device_id=device_id,
-                    )[0]
-                    if cons_cfg.is_active():
-                        docked_poses = evaluate_and_filter_poses_with_constraints(
-                            docked_poses, cached_apo_dock, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
-                        )
-                    if active_cov_spec.enabled:
-                        docked_poses, covalent_meta = tether_and_filter_covalent_poses(
-                            docked_poses, apo_complete, lig_st, active_cov_spec
-                        )
-                    docked_poses = docked_poses[:n_poses]
-                    best_gs = docked_poses[0]["score"]["gscore"] if docked_poses else 0.0
+                        try:
+                            cached_apo_dock = get_apo_receptor(receptor_dock, bs)
+                            apo_complete = get_apo_receptor(receptor_full, bs)
+                        except Exception:
+                            cached_apo_dock = receptor_dock.copy()
+                            apo_complete = receptor_full.copy()
+                        if dock_engine != "matcha":
+                            cached_rec_cff, _, _ = extract_opls_from_structure(
+                                cached_apo_dock, gpu_opls, assign_vsgb=False
+                            )
+
+                    m_poses_raw, m_stats = matcha_poses_by_idx.get(lig_idx, ([], {}))
                     extra = ""
                     if cons_cfg.is_active():
                         extra += " [constrained]"
                     if active_cov_spec.enabled:
                         extra += f" [covalent {active_cov_spec.residue_spec}]"
-                    stage_timings.append(
-                        (
-                            f"{kind}_INIT",
-                            time.perf_counter() - ts,
-                            f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f}{extra}",
+
+                    if dock_engine == "matcha":
+                        docked_poses = list(m_poses_raw)
+                        if cons_cfg.is_active():
+                            docked_poses = evaluate_and_filter_poses_with_constraints(
+                                docked_poses, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                            )
+                        if active_cov_spec.enabled:
+                            docked_poses, covalent_meta = tether_and_filter_covalent_poses(
+                                docked_poses, apo_complete, lig_st, active_cov_spec
+                            )
+                        docked_poses = docked_poses[:n_poses]
+                        stage_timings.append(
+                            (
+                                f"{kind}_MATCHA_INIT",
+                                time.perf_counter() - ts,
+                                f"{tag}poses={len(docked_poses)} pb4={m_stats.get('n_pb4', 0)}/{m_stats.get('n_raw', 0)} "
+                                f"best_score={m_stats.get('best_error', 0.0):.3f}{extra}",
+                            )
                         )
-                    )
+                    else:
+                        grid_poses = run_glide_docking_batch_gpu(
+                            [cached_apo_dock],
+                            [cached_rec_cff],
+                            [cached_box_center],
+                            lig_st,
+                            lig_cff,
+                            inner_box=inner_box,
+                            outer_box=28.0,
+                            recep_vscale=r_vscale,
+                            recep_ccut=r_ccut,
+                            lig_vscale=l_vscale,
+                            lig_ccut=l_ccut,
+                            cv_cutoff=cv_cut,
+                            n_out_poses=max(n_poses, 30 if (cons_cfg.is_active() or active_cov_spec.enabled) else n_poses),
+                            n_init_poses=65536,
+                            n_refine_poses=768,
+                            min_steps=120,
+                            rmsd_dedup=0.6,
+                            seed=42 + lig_idx * 97,
+                            device_id=device_id,
+                        )[0]
+                        for gp in grid_poses:
+                            gp["score"]["pose_source"] = "grid"
+                        if cons_cfg.is_active():
+                            grid_poses = evaluate_and_filter_poses_with_constraints(
+                                grid_poses, cached_apo_dock, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                            )
+                        if active_cov_spec.enabled:
+                            grid_poses, covalent_meta = tether_and_filter_covalent_poses(
+                                grid_poses, apo_complete, lig_st, active_cov_spec
+                            )
+                        if dock_engine == "hybrid":
+                            m_filt = list(m_poses_raw)
+                            if cons_cfg.is_active():
+                                m_filt = evaluate_and_filter_poses_with_constraints(
+                                    m_filt, apo_complete, lig_st, cons_cfg, ref_lig_st=cocrystal_ref_lig
+                                )
+                            if active_cov_spec.enabled:
+                                m_filt, cov_m = tether_and_filter_covalent_poses(
+                                    m_filt, apo_complete, lig_st, active_cov_spec
+                                )
+                                if covalent_meta is None:
+                                    covalent_meta = cov_m
+                            docked_poses, h_stats = merge_hybrid_pose_pools(
+                                m_filt,
+                                grid_poses,
+                                lig_st,
+                                max_poses=n_poses,
+                                rmsd_dedup=eff_matcha.hybrid_rmsd_dedup,
+                                matcha_fraction=eff_matcha.hybrid_matcha_fraction,
+                            )
+                            best_gs = min((x["score"]["gscore"] for x in docked_poses), default=0.0)
+                            stage_timings.append(
+                                (
+                                    f"{kind}_HYBRID_INIT",
+                                    time.perf_counter() - ts,
+                                    f"{tag}poses={len(docked_poses)} (matcha={h_stats['matcha_kept']} grid={h_stats['grid_kept']}) "
+                                    f"best_gscore={best_gs:.2f}{extra}",
+                                )
+                            )
+                        else:
+                            docked_poses = grid_poses[:n_poses]
+                            best_gs = docked_poses[0]["score"]["gscore"] if docked_poses else 0.0
+                            stage_timings.append(
+                                (
+                                    f"{kind}_INIT",
+                                    time.perf_counter() - ts,
+                                    f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f}{extra}",
+                                )
+                            )
                 else:
                     recs = [rc["receptor_st"] for rc in refined_complexes]
                     lig_final_records = []
@@ -369,6 +585,9 @@ def run_ifd_pipeline(
                             cplx.property["r_i_glide_lipo"] = ex_pose["lipo"]
                             cplx.property["r_i_glide_emodel"] = ex_pose["emodel"]
                             cplx.property["r_psp_Prime_Energy"] = float(rc_item["prime_energy"])
+                            pose_src, m_err = _attach_pose_provenance(
+                                cplx, rc_item.get("initial_dock", {}), include_props=(dock_engine != "grid")
+                            )
                             lig_final_records.append(
                                 {
                                     "entry": idx_r + 1,
@@ -378,6 +597,8 @@ def run_ifd_pipeline(
                                     "r_i_glide_ecoul": ex_pose["ecoul"],
                                     "r_i_glide_evdw": ex_pose["evdw"],
                                     "r_psp_Prime_Energy": float(rc_item["prime_energy"]),
+                                    "pose_source": pose_src,
+                                    "matcha_error": m_err,
                                 }
                             )
                             continue
@@ -432,6 +653,9 @@ def run_ifd_pipeline(
                         if "constraints_met" in best:
                             cplx.property["i_cuda_ifd_constraints_met"] = int(best["constraints_met"])
                             cplx.property["r_cuda_ifd_core_rmsd"] = float(best.get("core_rmsd", 0.0))
+                        pose_src, m_err = _attach_pose_provenance(
+                            cplx, rc_item.get("initial_dock", {}), include_props=(dock_engine != "grid")
+                        )
                         lig_final_records.append(
                             {
                                 "entry": idx_r + 1,
@@ -441,6 +665,8 @@ def run_ifd_pipeline(
                                 "r_i_glide_ecoul": float(best["score"]["ecoul"]),
                                 "r_i_glide_evdw": float(best["score"]["evdw"]),
                                 "r_psp_Prime_Energy": float(rc_item["prime_energy"]),
+                                "pose_source": pose_src,
+                                "matcha_error": m_err,
                             }
                         )
                     best_g = min((r["r_i_glide_gscore"] for r in lig_final_records), default=0.0)
@@ -527,6 +753,9 @@ def run_ifd_pipeline(
                 cplx.property["r_psp_Prime_Energy"] = float(rc_item["prime_energy"])
                 if covalent_meta is not None:
                     cplx.property["r_cdock_affinity"] = gs
+                pose_src, m_err = _attach_pose_provenance(
+                    cplx, rc_item.get("initial_dock", {}), include_props=(dock_engine != "grid")
+                )
                 lig_final_records.append(
                     {
                         "entry": idx_r + 1,
@@ -536,6 +765,8 @@ def run_ifd_pipeline(
                         "r_i_glide_ecoul": float(rc_item.get("initial_dock", {}).get("ecoul", 0.0)),
                         "r_i_glide_evdw": float(rc_item.get("initial_dock", {}).get("evdw", 0.0)),
                         "r_psp_Prime_Energy": float(rc_item["prime_energy"]),
+                        "pose_source": pose_src,
+                        "matcha_error": m_err,
                     }
                 )
 
@@ -559,13 +790,20 @@ def run_ifd_pipeline(
 
         with report_file.open("w", newline="") as fh:
             writer = csv.writer(fh)
+            include_src = dock_engine != "grid"
             header = ["Entry", "Ligand", score_name] + [prop for _, prop, _ in terms] + ["File"]
+            if include_src:
+                header.extend(["PoseSource", "MatchaError"])
             writer.writerow(header)
             for rank, rec in enumerate(all_final_records, 1):
                 row = [rank, rec.get("ligand_title", "ligand"), f"{rec[score_name]:.4f}"]
                 for _, prop, _ in terms:
                     row.append(f"{rec[prop]:.4f}")
                 row.append(f"{jobname}-out.maegz")
+                if include_src:
+                    row.append(rec.get("pose_source", "grid"))
+                    me = rec.get("matcha_error")
+                    row.append(f"{me:.4f}" if me is not None else "")
                 writer.writerow(row)
 
         out_maegz = out_path / f"{jobname}-out.maegz"
@@ -583,4 +821,5 @@ def run_ifd_pipeline(
         "stage_timings": stage_timings,
         "records": all_final_records,
         "out_dir": str(out_path),
+        "dock_engine": dock_engine,
     }
