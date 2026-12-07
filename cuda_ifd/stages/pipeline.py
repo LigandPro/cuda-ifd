@@ -68,13 +68,14 @@ def _extract_cocrystal_ligand(receptor_st, binding_site: str):
 
 def _attach_pose_provenance(cplx, init_score: dict, include_props: bool) -> tuple[str, float | None]:
     pose_src = str(init_score.get("pose_source", "grid"))
-    m_err = init_score.get("matcha_error")
+    m_score = init_score.get("matcha_score")
     if include_props or pose_src != "grid":
         cplx.property["s_ifd_pose_source"] = pose_src
-        if m_err is not None:
-            cplx.property["r_matcha_error_estimate"] = float(m_err)
+        if m_score is not None:
+            cplx.property["r_matcha_ranking_score"] = float(m_score)
+            cplx.property["r_matcha_cnn_score"] = float(init_score.get("matcha_cnn_score", 0.0))
             cplx.property["i_matcha_pb_passed"] = int(init_score.get("matcha_pb_count", 0))
-    return pose_src, (float(m_err) if m_err is not None else None)
+    return pose_src, (float(m_score) if m_score is not None else None)
 
 
 def run_ifd_pipeline(
@@ -297,7 +298,7 @@ def run_ifd_pipeline(
                     m_meta.get("wall_time_s", 0.0),
                     f"ligands={len(batch_items)} samples={m_meta.get('n_samples', eff_matcha.n_samples)} "
                     f"esm_cache={cache_lbl}({m_meta.get('esm_time_s', 0.0):.2f}s) "
-                    f"inf={m_meta.get('inference_time_s', 0.0):.2f}s policy={eff_matcha.clash_policy}{blind_lbl}",
+                    f"inf={m_meta.get('inference_time_s', 0.0):.2f}s gnina={m_meta.get('gnina_time_s', 0.0):.2f}s{blind_lbl}",
                 )
             )
 
@@ -356,7 +357,7 @@ def run_ifd_pipeline(
                             "INITIAL_DOCKING_MATCHA",
                             time.perf_counter() - ts,
                             f"{tag}poses={len(docked_poses)} pb4={m_stats.get('n_pb4', 0)}/{m_stats.get('n_raw', 0)} "
-                            f"best_score={m_stats.get('best_error', 0.0):.3f}",
+                            f"best_score={m_stats.get('best_score', 0.0):.2f} cnn={m_stats.get('best_cnn', 0.0):.2f}",
                         )
                     )
                 else:
@@ -390,8 +391,6 @@ def run_ifd_pipeline(
                             grid_poses,
                             lig_st,
                             max_poses=max_ext_poses,
-                            rmsd_dedup=eff_matcha.hybrid_rmsd_dedup,
-                            matcha_fraction=eff_matcha.hybrid_matcha_fraction,
                         )
                         stage_timings.append(
                             (
@@ -471,7 +470,7 @@ def run_ifd_pipeline(
                                 f"{kind}_MATCHA_INIT",
                                 time.perf_counter() - ts,
                                 f"{tag}poses={len(docked_poses)} pb4={m_stats.get('n_pb4', 0)}/{m_stats.get('n_raw', 0)} "
-                                f"best_score={m_stats.get('best_error', 0.0):.3f}{extra}",
+                                f"best_score={m_stats.get('best_score', 0.0):.2f} cnn={m_stats.get('best_cnn', 0.0):.2f}{extra}",
                             )
                         )
                     else:
@@ -523,8 +522,6 @@ def run_ifd_pipeline(
                                 grid_poses,
                                 lig_st,
                                 max_poses=n_poses,
-                                rmsd_dedup=eff_matcha.hybrid_rmsd_dedup,
-                                matcha_fraction=eff_matcha.hybrid_matcha_fraction,
                             )
                             best_gs = min((x["score"]["gscore"] for x in docked_poses), default=0.0)
                             stage_timings.append(
@@ -793,7 +790,7 @@ def run_ifd_pipeline(
             include_src = dock_engine != "grid"
             header = ["Entry", "Ligand", score_name] + [prop for _, prop, _ in terms] + ["File"]
             if include_src:
-                header.extend(["PoseSource", "MatchaError"])
+                header.extend(["PoseSource", "MatchaScore"])
             writer.writerow(header)
             for rank, rec in enumerate(all_final_records, 1):
                 row = [rank, rec.get("ligand_title", "ligand"), f"{rec[score_name]:.4f}"]

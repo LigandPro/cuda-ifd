@@ -1,16 +1,4 @@
-"""Pluggable Matcha pose-generator engine for CUDA-IFD (matcha and hybrid modes).
-
-Keeps Matcha isolated inside its own PyTorch/CUDA virtual environment while
-exposing a clean batch pose-generation contract to the CUDA-IFD orchestrator:
-  1. Exports the intact prepared apo receptor (PDB) and all batch ligands (SDF).
-  2. Launches matcha_worker.py once per target batch with persistent ESM-2 caching.
-  3. Transfers Matcha heavy-atom coordinates back onto the exact prepared Maestro
-     ligand topology (preserving formal charges, protonation states, bond orders,
-     and stereo) and reconstructs attached hydrogens in local rigid frames.
-  4. Applies IFD-adapted filtering (strict intramolecular geometry, relaxed
-     intermolecular side-chain clashes) and optional hybrid pool merging with
-     GPU grid-docking poses before GPU PRIME_REFINEMENT.
-"""
+"""Strong Matcha 2.0.0 + GNINA pose-generator engine for CUDA-IFD (matcha and hybrid modes)."""
 from __future__ import annotations
 
 import json
@@ -28,28 +16,25 @@ import numpy as np
 
 DEFAULT_MATCHA_SEARCH_DIRS = (
     "/mnt/ligandpro/soft/drug_design/matcha",
-    "/mnt/ligandpro/nikolenko/matcha",
     "/home/nikolenko/work/Projects/Matcha",
 )
+
+DEFAULT_GNINA_CANDIDATES = (
+    "/mnt/ligandpro/soft/drug_design/matcha/bin/gnina",
+    "/mnt/ligandpro/soft/gnina/1.3.3/gnina",
+)
+
+HYBRID_RMSD_DEDUP = 0.75
+HYBRID_MATCHA_FRACTION = 0.5
+MATCHA_RMSD_DEDUP = 0.6
 
 
 @dataclass
 class MatchaConfig:
-    engine: str | None = None  # grid | matcha | hybrid
+    engine: str | None = None
     matcha_dir: str | None = None
-    matcha_python: str | None = None
-    checkpoints_dir: str | None = None
-    hf_home: str | None = None
-    cache_dir: str | None = None
     n_samples: int | None = None
-    clash_policy: str | None = None  # relaxed | strict | none
     blind: bool | None = None
-    docking_batch_limit: int | None = None
-    scoring_batch_size: int | None = None
-    rmsd_dedup: float | None = None
-    hybrid_rmsd_dedup: float | None = None
-    hybrid_matcha_fraction: float | None = None
-    keep_workdir: bool = False
 
     def normalized_engine(self) -> str:
         eng = (self.engine or "grid").strip().lower()
@@ -57,26 +42,18 @@ class MatchaConfig:
             raise ValueError(f"Unsupported docking engine: {self.engine!r} (expected grid, matcha, or hybrid)")
         return eng
 
-    def normalized_clash_policy(self) -> str:
-        pol = (self.clash_policy or "relaxed").strip().lower()
-        if pol not in ("relaxed", "strict", "none"):
-            raise ValueError(
-                f"Unsupported Matcha clash policy: {self.clash_policy!r} (expected relaxed, strict, or none)"
-            )
-        return pol
-
 
 @dataclass
 class MatchaRuntime:
     python_bin: Path
     checkpoints_dir: Path
+    gnina_bin: Path
     matcha_repo: Path | None
     hf_home: Path | None
     cache_dir: Path
 
 
 def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None = None) -> MatchaConfig:
-    """Merge .inp directives with explicit CLI overrides (CLI takes precedence)."""
     cfg = MatchaConfig()
     opts: dict[str, str] = {}
     if getattr(spec, "options", None):
@@ -85,161 +62,112 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
         if getattr(stg, "kind", "") in ("INITIAL_DOCKING", "GLIDE_DOCKING2", "COVALENT_DOCKING"):
             for k, v in stg.params.items():
                 ku = k.upper()
-                if ku.startswith("MATCHA_") or ku.startswith("HYBRID_") or ku == "DOCKING_ENGINE":
+                if ku in ("DOCKING_ENGINE", "MATCHA_DIR", "MATCHA_SAMPLES", "MATCHA_BLIND"):
                     opts.setdefault(ku, v)
 
     if "DOCKING_ENGINE" in opts:
         cfg.engine = opts["DOCKING_ENGINE"].strip().lower()
     if "MATCHA_DIR" in opts:
         cfg.matcha_dir = opts["MATCHA_DIR"].strip()
-    if "MATCHA_PYTHON" in opts:
-        cfg.matcha_python = opts["MATCHA_PYTHON"].strip()
-    if "MATCHA_CHECKPOINTS" in opts:
-        cfg.checkpoints_dir = opts["MATCHA_CHECKPOINTS"].strip()
-    if "MATCHA_CACHE_DIR" in opts:
-        cfg.cache_dir = opts["MATCHA_CACHE_DIR"].strip()
     if "MATCHA_SAMPLES" in opts:
         cfg.n_samples = max(1, int(opts["MATCHA_SAMPLES"]))
-    if "MATCHA_CLASH_POLICY" in opts:
-        cfg.clash_policy = opts["MATCHA_CLASH_POLICY"].strip().lower()
     if "MATCHA_BLIND" in opts:
         cfg.blind = opts["MATCHA_BLIND"].strip().lower() in ("yes", "true", "1")
-    if "HYBRID_RMSD_DEDUP" in opts:
-        cfg.hybrid_rmsd_dedup = float(opts["HYBRID_RMSD_DEDUP"])
-    if "HYBRID_MATCHA_FRACTION" in opts:
-        cfg.hybrid_matcha_fraction = float(opts["HYBRID_MATCHA_FRACTION"])
 
     if cli_override is not None:
         if cli_override.engine is not None:
             cfg.engine = cli_override.engine
         if cli_override.matcha_dir is not None:
             cfg.matcha_dir = cli_override.matcha_dir
-        if cli_override.matcha_python is not None:
-            cfg.matcha_python = cli_override.matcha_python
-        if cli_override.checkpoints_dir is not None:
-            cfg.checkpoints_dir = cli_override.checkpoints_dir
-        if cli_override.hf_home is not None:
-            cfg.hf_home = cli_override.hf_home
-        if cli_override.cache_dir is not None:
-            cfg.cache_dir = cli_override.cache_dir
         if cli_override.n_samples is not None:
             cfg.n_samples = cli_override.n_samples
-        if cli_override.clash_policy is not None:
-            cfg.clash_policy = cli_override.clash_policy
         if cli_override.blind is not None:
             cfg.blind = cli_override.blind
-        if cli_override.docking_batch_limit is not None:
-            cfg.docking_batch_limit = cli_override.docking_batch_limit
-        if cli_override.scoring_batch_size is not None:
-            cfg.scoring_batch_size = cli_override.scoring_batch_size
-        if cli_override.rmsd_dedup is not None:
-            cfg.rmsd_dedup = cli_override.rmsd_dedup
-        if cli_override.hybrid_rmsd_dedup is not None:
-            cfg.hybrid_rmsd_dedup = cli_override.hybrid_rmsd_dedup
-        if cli_override.hybrid_matcha_fraction is not None:
-            cfg.hybrid_matcha_fraction = cli_override.hybrid_matcha_fraction
-        if cli_override.keep_workdir:
-            cfg.keep_workdir = True
 
     cfg.engine = cfg.normalized_engine()
-    cfg.clash_policy = cfg.normalized_clash_policy() if cfg.clash_policy is not None else "relaxed"
-    cfg.n_samples = 20 if cfg.n_samples is None else max(1, int(cfg.n_samples))
+    cfg.n_samples = 40 if cfg.n_samples is None else max(1, int(cfg.n_samples))
     cfg.blind = False if cfg.blind is None else bool(cfg.blind)
-    cfg.docking_batch_limit = 15000 if cfg.docking_batch_limit is None else int(cfg.docking_batch_limit)
-    cfg.scoring_batch_size = 4 if cfg.scoring_batch_size is None else int(cfg.scoring_batch_size)
-    cfg.rmsd_dedup = 0.6 if cfg.rmsd_dedup is None else float(cfg.rmsd_dedup)
-    cfg.hybrid_rmsd_dedup = 0.75 if cfg.hybrid_rmsd_dedup is None else float(cfg.hybrid_rmsd_dedup)
-    cfg.hybrid_matcha_fraction = 0.5 if cfg.hybrid_matcha_fraction is None else float(cfg.hybrid_matcha_fraction)
     return cfg
 
 
 def resolve_matcha_runtime(cfg: MatchaConfig) -> MatchaRuntime:
-    """Locate Matcha's isolated Python venv, checkpoints, source package, and caches."""
     candidates: list[Path] = []
-    for raw in (
-        cfg.matcha_dir,
-        os.environ.get("CUDA_IFD_MATCHA_DIR"),
-        *DEFAULT_MATCHA_SEARCH_DIRS,
-    ):
+    for raw in (cfg.matcha_dir, os.environ.get("CUDA_IFD_MATCHA_DIR"), *DEFAULT_MATCHA_SEARCH_DIRS):
         if raw:
             p = Path(raw).expanduser()
             if p not in candidates:
                 candidates.append(p)
 
     python_bin: Path | None = None
-    explicit_py = cfg.matcha_python or os.environ.get("CUDA_IFD_MATCHA_PYTHON")
-    if explicit_py:
-        p = Path(explicit_py).expanduser()
-        if p.exists():
-            python_bin = p
-    if python_bin is None:
-        for base in candidates:
-            for rel in ("venv/bin/python", ".venv/bin/python", "bin/python"):
-                p = base / rel
-                if p.exists():
-                    python_bin = p
-                    break
-            if python_bin is not None:
+    for base in candidates:
+        for rel in ("venv/bin/python", ".venv/bin/python", "bin/python"):
+            p = base / rel
+            if p.exists():
+                python_bin = p
                 break
-
+        if python_bin is not None:
+            break
     if python_bin is None:
         searched = ", ".join(str(c) for c in candidates)
         raise FileNotFoundError(
-            f"Could not find Matcha Python environment (searched: {searched}). "
-            "Pass --matcha-dir <path> or set CUDA_IFD_MATCHA_DIR."
+            f"Could not find Matcha 2.0.0 Python venv (searched: {searched}). Pass --matcha-dir <path>."
         )
 
     checkpoints_dir: Path | None = None
-    explicit_ckpt = cfg.checkpoints_dir or os.environ.get("CUDA_IFD_MATCHA_CHECKPOINTS")
-    ckpt_candidates: list[Path] = []
-    if explicit_ckpt:
-        ckpt_candidates.append(Path(explicit_ckpt).expanduser())
     for base in candidates:
-        ckpt_candidates.append(base / "checkpoints")
-    for c in ckpt_candidates:
-        if (c / "pipeline" / "stage1").exists():
+        c = base / "checkpoints"
+        if (c / "matcha_pipeline" / "stage1" / "model.safetensors").exists():
             checkpoints_dir = c
             break
-
     if checkpoints_dir is None:
-        searched = ", ".join(str(c) for c in ckpt_candidates)
+        searched = ", ".join(str(c / "checkpoints") for c in candidates)
         raise FileNotFoundError(
-            f"Could not find Matcha checkpoints (pipeline/stage1) in: {searched}. "
-            "Pass --matcha-checkpoints <path> or set CUDA_IFD_MATCHA_CHECKPOINTS."
+            f"Could not find Matcha 2.0.0 checkpoints (matcha_pipeline/stage1) in: {searched}."
+        )
+
+    gnina_bin: Path | None = None
+    gnina_candidates = [base / "bin" / "gnina" for base in candidates]
+    gnina_candidates.extend(Path(p) for p in DEFAULT_GNINA_CANDIDATES)
+    which_gnina = shutil.which("gnina")
+    if which_gnina:
+        gnina_candidates.append(Path(which_gnina))
+    for g in gnina_candidates:
+        if g.exists():
+            gnina_bin = g
+            break
+    if gnina_bin is None:
+        raise FileNotFoundError(
+            "Could not find GNINA binary required for Matcha 2.0.0 scoring. "
+            "Expected /mnt/ligandpro/soft/drug_design/matcha/bin/gnina."
         )
 
     matcha_repo: Path | None = None
     for base in candidates:
         for sub in (base / "src", base):
-            if (sub / "matcha" / "cli.py").exists():
+            if (sub / "matcha" / "scoring" / "gnina_scorer.py").exists():
                 matcha_repo = sub
                 break
         if matcha_repo is not None:
             break
 
     hf_home: Path | None = None
-    hf_candidates: list[Path] = []
-    for raw in (cfg.hf_home, os.environ.get("CUDA_IFD_MATCHA_HF_HOME"), os.environ.get("HF_HOME")):
-        if raw:
-            hf_candidates.append(Path(raw).expanduser())
     for base in candidates:
-        hf_candidates.append(base / "hf")
-    for h in hf_candidates:
+        h = base / "hf"
         if (h / "hub" / "models--facebook--esm2_t12_35M_UR50D").exists():
             hf_home = h
             break
-    if hf_home is None:
-        for h in hf_candidates:
-            if h.exists():
-                hf_home = h
-                break
+    if hf_home is None and os.environ.get("HF_HOME"):
+        h = Path(os.environ["HF_HOME"]).expanduser()
+        if h.exists():
+            hf_home = h
 
-    cache_raw = cfg.cache_dir or os.environ.get("CUDA_IFD_MATCHA_CACHE")
+    cache_raw = os.environ.get("CUDA_IFD_MATCHA_CACHE")
     cache_dir = Path(cache_raw).expanduser() if cache_raw else (Path.home() / ".cache" / "cuda-ifd" / "matcha_esm")
 
     return MatchaRuntime(
         python_bin=python_bin,
         checkpoints_dir=checkpoints_dir,
+        gnina_bin=gnina_bin,
         matcha_repo=matcha_repo,
         hf_home=hf_home,
         cache_dir=cache_dir,
@@ -247,7 +175,6 @@ def resolve_matcha_runtime(cfg: MatchaConfig) -> MatchaRuntime:
 
 
 def _heavy_graph_from_maestro(lig_st) -> tuple[list[int], list[int], list[set[int]]]:
-    """Return 0-based heavy atom indices in lig_st, atomic numbers, and adjacency sets."""
     heavy_0: list[int] = []
     elements: list[int] = []
     idx_to_pos: dict[int, int] = {}
@@ -275,7 +202,6 @@ def _find_heavy_atom_mapping(
     src_elems: list[int],
     src_bonds: list[list[Any]],
 ) -> list[int]:
-    """Map each target heavy-atom index i -> source heavy-atom index mapping[i]."""
     n = len(target_elems)
     if len(src_elems) != n:
         raise ValueError(f"Heavy-atom count mismatch: Maestro has {n}, Matcha returned {len(src_elems)}")
@@ -309,13 +235,12 @@ def _find_heavy_atom_mapping(
     mapping = [-1] * n
     used = [False] * n
     steps = [0]
-    max_steps = 200_000
 
     def _backtrack(pos: int) -> bool:
         if pos == n:
             return True
         steps[0] += 1
-        if steps[0] > max_steps:
+        if steps[0] > 200_000:
             return False
         u = order[pos]
         for v in candidates[u]:
@@ -345,7 +270,6 @@ def _find_heavy_atom_mapping(
 
 
 def _proper_rotation_from_vectors(src_vecs: np.ndarray, dst_vecs: np.ndarray) -> np.ndarray:
-    """Compute a 3x3 proper rotation matrix R (det=+1) mapping src_vecs -> dst_vecs."""
     if len(src_vecs) == 0:
         return np.eye(3, dtype=np.float64)
 
@@ -388,7 +312,6 @@ def transfer_heavy_coords_to_maestro(
     heavy_elements: list[int],
     heavy_bonds: list[list[Any]],
 ) -> np.ndarray:
-    """Transfer Matcha heavy-atom coords onto lig_st and reconstruct hydrogens in local frames."""
     heavy_coords = np.asarray(heavy_coords, dtype=np.float64)
     orig_xyz = np.asarray(lig_st.getXYZ(), dtype=np.float64)
     new_xyz = orig_xyz.copy()
@@ -445,27 +368,25 @@ def filter_and_rank_matcha_poses(
     heavy_elements: list[int],
     heavy_bonds: list[list[Any]],
     *,
-    clash_policy: str = "relaxed",
     blind: bool = False,
     max_poses: int = 20,
-    rmsd_dedup: float = 0.6,
+    rmsd_dedup: float = MATCHA_RMSD_DEDUP,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Filter, rank, and deduplicate Matcha poses for GPU PRIME_REFINEMENT."""
-    policy = clash_policy.strip().lower()
     heavy_mask = np.array([a.atomic_number > 1 for a in lig_st.atom], dtype=bool)
     n_raw = len(samples_meta)
     if n_raw == 0:
-        return [], {"n_raw": 0, "n_kept": 0, "n_pb4": 0, "n_intramol_ok": 0, "best_error": float("inf")}
+        return [], {"n_raw": 0, "n_kept": 0, "n_pb4": 0, "best_score": float("inf"), "best_cnn": 0.0}
 
     scored: list[tuple[tuple[float, ...], dict[str, Any]]] = []
     n_pb4 = 0
-    n_intramol_ok = 0
 
     for idx, meta in enumerate(samples_meta):
         hc = heavy_coords_stack[idx]
         if not np.all(np.isfinite(hc)):
             continue
-        err = float(meta.get("error_estimate_0", float("inf")))
+        rank_score = float(meta.get("ranking_score", float("inf")))
+        cnn_score = float(meta.get("cnn_score", 0.0))
+        min_aff = float(meta.get("minimized_affinity", 0.0))
         pb_count = int(meta.get("pb_passed_count", 0))
         not_far = bool(meta.get("not_far", True))
         no_int_clash = bool(meta.get("no_int_clash", True))
@@ -476,31 +397,23 @@ def filter_and_rank_matcha_poses(
 
         if pb_count == 4:
             n_pb4 += 1
-        if intramol_ok and no_int_clash:
-            n_intramol_ok += 1
 
         try:
             full_xyz = transfer_heavy_coords_to_maestro(lig_st, hc, heavy_elements, heavy_bonds)
         except Exception:
             continue
 
-        if policy == "strict":
-            tier = 0 if (intramol_ok and pb_count == 4) else (1 if (intramol_ok and no_int_clash) else 2)
-            rank_val = err
-        elif policy == "relaxed":
-            in_pocket_ok = True if blind else not_far
-            if intramol_ok and no_int_clash and in_pocket_ok:
-                tier = 0
-            elif intramol_ok and no_int_clash:
-                tier = 1
-            else:
-                tier = 2
-            rank_val = err - (0.15 if no_clash else 0.0) - (0.10 if no_vol_clash else 0.0)
-        else:
+        in_pocket_ok = True if blind else not_far
+        if intramol_ok and no_int_clash and in_pocket_ok:
             tier = 0
-            rank_val = err
+        elif intramol_ok and no_int_clash:
+            tier = 1
+        else:
+            tier = 2
 
-        proxy_gscore = float(np.clip(-8.0 + 0.2 * err, -20.0, 10.0))
+        rank_val = rank_score - 0.5 * pb_count
+        proxy_gscore = float(np.clip(min_aff if min_aff != 0.0 else (-8.0 + 0.2 * rank_score), -20.0, 10.0))
+
         pose_dict = {
             "coords": full_xyz,
             "score": {
@@ -509,22 +422,20 @@ def filter_and_rank_matcha_poses(
                 "ecoul": 0.0,
                 "hbond": 0.0,
                 "lipo": 0.0,
-                "emodel": float(err),
-                "matcha_error": err,
+                "emodel": rank_score,
+                "matcha_score": rank_score,
+                "matcha_cnn_score": cnn_score,
                 "matcha_pb_count": pb_count,
-                "matcha_not_far": not_far,
                 "matcha_no_int_clash": no_int_clash,
                 "matcha_no_clash": no_clash,
                 "matcha_no_vol_clash": no_vol_clash,
                 "matcha_buried_frac": buried_frac,
-                "matcha_intramol_valid": intramol_ok,
                 "pose_source": "matcha",
             },
         }
-        scored.append(((float(tier), float(rank_val), float(err), float(idx)), pose_dict))
+        scored.append(((float(tier), float(rank_val), float(rank_score), float(idx)), pose_dict))
 
     scored.sort(key=lambda x: x[0])
-
     preferred = [p for key, p in scored if key[0] == 0.0]
     pool = preferred if preferred else [p for _, p in scored]
 
@@ -537,16 +448,15 @@ def filter_and_rank_matcha_poses(
         if len(kept) >= max_poses:
             break
 
-    best_err = min((p["score"]["matcha_error"] for p in kept), default=float("inf"))
-    stats = {
+    best_score = min((p["score"]["matcha_score"] for p in kept), default=float("inf"))
+    best_cnn = max((p["score"]["matcha_cnn_score"] for p in kept), default=0.0)
+    return kept, {
         "n_raw": n_raw,
         "n_kept": len(kept),
         "n_pb4": n_pb4,
-        "n_intramol_ok": n_intramol_ok,
-        "best_error": best_err,
-        "used_fallback_tier": (len(preferred) == 0 and len(kept) > 0),
+        "best_score": best_score,
+        "best_cnn": best_cnn,
     }
-    return kept, stats
 
 
 def merge_hybrid_pose_pools(
@@ -555,26 +465,16 @@ def merge_hybrid_pose_pools(
     lig_st,
     *,
     max_poses: int = 20,
-    rmsd_dedup: float = 0.75,
-    matcha_fraction: float = 0.5,
+    rmsd_dedup: float = HYBRID_RMSD_DEDUP,
+    matcha_fraction: float = HYBRID_MATCHA_FRACTION,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Interleave Matcha and GPU grid pose pools with heavy-atom RMSD deduplication."""
     heavy_mask = np.array([a.atomic_number > 1 for a in lig_st.atom], dtype=bool)
     frac = min(max(float(matcha_fraction), 0.0), 1.0)
     target_matcha = int(round(max_poses * frac))
     target_grid = max_poses - target_matcha
 
-    m_list = []
-    for p in matcha_poses:
-        sc = dict(p.get("score", {}))
-        sc.setdefault("pose_source", "matcha")
-        m_list.append({**p, "score": sc})
-
-    g_list = []
-    for p in grid_poses:
-        sc = dict(p.get("score", {}))
-        sc.setdefault("pose_source", "grid")
-        g_list.append({**p, "score": sc})
+    m_list = [{**p, "score": {**p.get("score", {}), "pose_source": "matcha"}} for p in matcha_poses]
+    g_list = [{**p, "score": {**p.get("score", {}), "pose_source": "grid"}} for p in grid_poses]
 
     merged: list[dict[str, Any]] = []
     m_kept = 0
@@ -640,7 +540,6 @@ def _export_ligand_heavy_sdf(lig_st, dest_sdf: Path) -> None:
 
 
 def _resolve_cuda_visible_device(device_id: int) -> str:
-    """Map logical device_id through an already-set CUDA_VISIBLE_DEVICES list."""
     existing = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if existing:
         devs = [d.strip() for d in existing.split(",") if d.strip()]
@@ -652,7 +551,6 @@ def _resolve_cuda_visible_device(device_id: int) -> str:
 
 
 def _build_isolated_worker_env(device_id: int, hf_home: Path | None) -> dict[str, str]:
-    """Build a clean environment for Matcha's Python venv without Schrodinger runtime leakage."""
     env = os.environ.copy()
     for k in (
         "PYTHONHOME",
@@ -689,14 +587,6 @@ def run_matcha_batch(
     max_poses_per_lig: int = 20,
     debug: bool = False,
 ) -> tuple[dict[str, tuple[list[dict[str, Any]], dict[str, Any]]], dict[str, Any]]:
-    """Run Matcha once in an isolated subprocess for a batch of ligands against one receptor.
-
-    Each item in lig_items must have:
-      - "uid": str
-      - "lig_st": Schrodinger Structure
-      - "box_center": np.ndarray | list[float] | None
-      - optional "max_poses": int
-    """
     if not lig_items:
         return {}, {"esm_cache_hit": False, "n_ligands": 0, "wall_time_s": 0.0}
 
@@ -723,13 +613,14 @@ def run_matcha_batch(
             lig_entries.append({"uid": uid, "sdf_path": str(sdf_path), "box_center": center_list})
             lig_map[uid] = item
 
-        n_samples = max(int(cfg.n_samples or 20), int(max_poses_per_lig))
+        n_samples = max(int(cfg.n_samples or 40), int(max_poses_per_lig))
         out_json = tmp_root / "matcha_output.json"
         out_npz = tmp_root / "matcha_coords.npz"
         spec_json = tmp_root / "matcha_spec.json"
         spec_payload = {
             "receptor_pdb": str(rec_pdb),
             "checkpoints_dir": str(runtime.checkpoints_dir),
+            "gnina_bin": str(runtime.gnina_bin),
             "matcha_repo": str(runtime.matcha_repo) if runtime.matcha_repo else None,
             "hf_home": str(runtime.hf_home) if runtime.hf_home else None,
             "cache_dir": str(runtime.cache_dir),
@@ -738,15 +629,12 @@ def run_matcha_batch(
             "out_npz": str(out_npz),
             "run_name": "cuda_ifd_matcha",
             "n_samples": n_samples,
-            "docking_batch_limit": int(cfg.docking_batch_limit or 15000),
-            "scoring_batch_size": int(cfg.scoring_batch_size or 4),
             "blind": bool(cfg.blind),
             "ligands": lig_entries,
         }
         spec_json.write_text(json.dumps(spec_payload, indent=2))
 
         env = _build_isolated_worker_env(device_id, runtime.hf_home)
-
         cmd = [str(runtime.python_bin), str(worker_script), "--spec", str(spec_json)]
         proc = subprocess.run(
             cmd,
@@ -759,7 +647,7 @@ def run_matcha_batch(
         if proc.returncode != 0 or not out_json.exists() or not out_npz.exists():
             tail = "\n".join((proc.stdout or "").splitlines()[-40:])
             raise RuntimeError(
-                f"Matcha worker failed (rc={proc.returncode}) using {runtime.python_bin}:\n{tail}"
+                f"Matcha 2.0.0 worker failed (rc={proc.returncode}) using {runtime.python_bin}:\n{tail}"
             )
         if debug and proc.stdout:
             print(proc.stdout)
@@ -772,7 +660,7 @@ def run_matcha_batch(
             ldata = payload.get("ligands", {}).get(uid, {})
             samples_meta = ldata.get("samples", [])
             if uid not in npz or not samples_meta:
-                results[uid] = ([], {"n_raw": 0, "n_kept": 0, "n_pb4": 0, "best_error": float("inf")})
+                results[uid] = ([], {"n_raw": 0, "n_kept": 0, "n_pb4": 0, "best_score": float("inf"), "best_cnn": 0.0})
                 continue
             poses, stats = filter_and_rank_matcha_poses(
                 item["lig_st"],
@@ -780,10 +668,8 @@ def run_matcha_batch(
                 npz[uid],
                 ldata["heavy_elements"],
                 ldata["heavy_bonds"],
-                clash_policy=cfg.clash_policy or "relaxed",
                 blind=bool(payload.get("blind", cfg.blind)),
                 max_poses=int(item.get("max_poses", max_poses_per_lig)),
-                rmsd_dedup=float(cfg.rmsd_dedup if cfg.rmsd_dedup is not None else 0.6),
             )
             results[uid] = (poses, stats)
 
@@ -791,16 +677,14 @@ def run_matcha_batch(
             "esm_cache_hit": bool(payload.get("esm_cache_hit", False)),
             "esm_time_s": float(payload.get("esm_time_s", 0.0)),
             "inference_time_s": float(payload.get("inference_time_s", 0.0)),
+            "gnina_time_s": float(payload.get("gnina_time_s", 0.0)),
             "filter_time_s": float(payload.get("filter_time_s", 0.0)),
             "worker_total_s": float(payload.get("total_time_s", 0.0)),
             "wall_time_s": time.perf_counter() - t0,
             "blind": bool(payload.get("blind", cfg.blind)),
             "n_samples": n_samples,
             "n_ligands": len(lig_items),
-            "workdir": str(tmp_root) if cfg.keep_workdir else None,
         }
         return results, batch_meta
     finally:
-        if not cfg.keep_workdir:
-            shutil.rmtree(tmp_root, ignore_errors=True)
-
+        shutil.rmtree(tmp_root, ignore_errors=True)

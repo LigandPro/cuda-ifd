@@ -28,8 +28,8 @@ GPU-accelerated drop-in replacement for Schrödinger Induced Fit Docking (`$SCHR
 ### Pose Generation Engines (`--dock-engine`)
 
 - `grid` (default): classic GPU 3D-grid search (65,536 poses + torsion refinement) on softened/trimmed pocket.
-- `matcha` (`--matcha`): runs Matcha 3-stage Riemannian flow matching in an isolated PyTorch/CUDA subprocess (auto-detects `/mnt/ligandpro/soft/drug_design/matcha`) on the intact prepared receptor with persistent disk caching of ESM-2 receptor embeddings, maps heavy-atom coordinates back onto the exact prepared Maestro ligand topology (preserving formal charges, protonation, and local-frame hydrogens), applies an IFD-adapted relaxed clash filter (strict intramolecular geometry, allowing minor side-chain clashes to be resolved by GPU `PRIME_REFINEMENT`), and releases GPU memory before flexible pocket refinement. Multi-ligand `.inp` files and multi-`.inp` CLI batches sharing a target receptor are automatically batched into a single Matcha invocation.
-- `hybrid` (`--hybrid`): merges Matcha and GPU grid pose pools with heavy-atom RMSD deduplication (`--hybrid-rmsd-dedup 0.75`, `--hybrid-matcha-fraction 0.5`) before GPU `PRIME_REFINEMENT`, tagging each final complex with `s_ifd_pose_source` (`matcha` / `grid`) and `r_matcha_error_estimate`.
+- `matcha` (`--matcha`): runs strong Matcha 2.0.0 (`run_v2_inference_pipeline`, 40 samples default) + GNINA v1.3.3 local minimization and composite CNN/Vina scoring in an isolated PyTorch/CUDA subprocess (auto-detects `/mnt/ligandpro/soft/drug_design/matcha`) with persistent ESM-2 receptor caching, transfers heavy-atom coordinates onto the exact prepared Maestro ligand topology with local-frame hydrogen reconstruction, and releases GPU memory before GPU `PRIME_REFINEMENT`. Multi-ligand `.inp` files and multi-`.inp` CLI runs sharing a target receptor are batched into a single Matcha invocation.
+- `hybrid` (`--hybrid`): merges strong Matcha 2.0.0 + GNINA and GPU 3D-grid pose pools with heavy-atom RMSD deduplication before GPU `PRIME_REFINEMENT`, tagging each final complex with `s_ifd_pose_source` (`matcha` / `grid`), `r_matcha_ranking_score`, and `r_matcha_cnn_score`.
 
 ### Scoring Modes
 
@@ -43,7 +43,7 @@ GPU-accelerated drop-in replacement for Schrödinger Induced Fit Docking (`$SCHR
 | --- | --- |
 | Native IFD CLI | `-SUBHOST`, `-HOST`, `-NGLIDECPU`, `-NPRIMECPU`, `-JOBNAME`, `-WAIT`, `-NOJOBID`, `-OVERWRITE`, `-RESTART`, `-REMOVE_WORKDIR`, `-CLEANUP`, `-NOLOCAL`, `-SAVE`, `-STRICT`, `-RETRIES`, `-D/-DEBUG`, `-v/-version`, `-h/-help` |
 | GPU Extensions | `-GPU/--gpu`, `-OPLS/--opls`, `--scoring-mode auto\|exact\|gpu`, `--exact-opls4`, `--fast`, `--out-dir`, multi-`.inp` batching |
-| Matcha / Hybrid | `--dock-engine grid\|matcha\|hybrid`, `--matcha`, `--hybrid`, `--matcha-dir`, `--matcha-checkpoints`, `--matcha-samples`, `--matcha-clash-policy relaxed\|strict\|none`, `--matcha-blind`, `--matcha-cache-dir`, `--hybrid-rmsd-dedup`, `--hybrid-matcha-fraction`, `.inp`: `DOCKING_ENGINE`, `MATCHA_SAMPLES`, `MATCHA_CLASH_POLICY`, `MATCHA_BLIND` |
+| Matcha / Hybrid | `--dock-engine grid\|matcha\|hybrid`, `--matcha`, `--hybrid`, `--matcha-dir`, `--matcha-samples` (default 40), `--matcha-blind`, `.inp`: `DOCKING_ENGINE`, `MATCHA_SAMPLES`, `MATCHA_BLIND` |
 | Constraints | `GRIDGEN_CONSTRAINT_FILE` / `CONSTRAINT_FILE` (`.con` & JSON), `DOCKING_USE_CONS`, `DOCKING_NREQUIRED_CONS`, `HBOND_CONSTRAINTS`, `POS_CONSTRAINTS`, `DOCKING_CORE_RESTRAIN`, `DOCKING_CORE_SMARTS`, `DOCKING_CORE_ATOMS`, `DOCKING_CORE_POS_MAX_RMSD`, `REF_LIGAND_FILE` |
 | Implicit Membrane | `USE_MEMBRANE yes`, `MEMBRANE_FILE`, `MEMBRANE_THICKNESS`, `MEMBRANE_CENTER_Z`, Maestro `r_psp_Membrane_z_min/z_max` |
 | Covalent IFD | `STAGE COVALENT_DOCKING` / `COVALENT yes`, `COVALENT_RESIDUE`, `COVALENT_RECEPTOR_ATOM`, `COVALENT_LIGAND_ATOM`, `REACTION_SMARTS`, `COVALENT_BOND_LENGTH`, `r_cdock_affinity` |
