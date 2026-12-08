@@ -309,13 +309,14 @@ def run_prime_refinement_batch_gpu(
     # Build mobile_mask for SITE_OPT: ligand + all atoms (or sidechains) of active residues
     mobile_batch = np.zeros((B, n_tot), dtype=np.int32)
     mobile_batch[:, n_rec:] = 1  # Ligand is always mobile in SITE_OPT
-    for b in range(B):
-        for res, lbl, r_atoms in residues:
-            if lbl not in per_pose_res[b]:
-                continue
-            for a in res.atom:
-                if refine_backbone or (a.pdbname.strip() not in {"N", "CA", "C", "O"}):
-                    mobile_batch[b, a.index - 1] = 1
+    common_mobile = np.zeros(n_tot, dtype=np.int32)
+    for res, lbl, _r_atoms in residues:
+        if lbl not in union_active:
+            continue
+        for a in res.atom:
+            if refine_backbone or (a.pdbname.strip() not in {"N", "CA", "C", "O"}):
+                common_mobile[a.index - 1] = 1
+    mobile_batch[:, :n_rec] = common_mobile[None, :n_rec]
 
     # Run Batched GPU SITE_OPT (Fast GPU-resident FP32 FIRE + Final Exact FP64 OPLS + VSGB 2.1)
     min_coords, energies = cff.minimize_batch_gpu(

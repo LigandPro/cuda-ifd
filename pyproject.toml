@@ -1,6 +1,6 @@
 [project]
 name = "cuda-ifd"
-version = "0.1.0"
+version = "0.5.0"
 description = "CUDA-accelerated Induced Fit Docking (1-to-1 Schrodinger IFD parity)"
 requires-python = ">=3.10"
 dependencies = ["numpy"]

@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 USAGE_TEXT = """Usage: cuda-ifd [options] <jobname>.inp [<jobname2>.inp ...]
 
@@ -45,18 +45,35 @@ CUDA-IFD Extensions:
   --strict-opls           Fail instead of mapping OPLS4/F16 to OPLS_2005 in gpu mode.
   -OUT_DIR, --out-dir <d> Output directory (default: CWD for single job, .inp dir for batch).
 
-Matcha / Hybrid Pose Generation:
-  --dock-engine <mode>    grid | matcha | hybrid (default: grid).
+ML & External Stage-1 Pose Engines:
+  --dock-engine <mode>    grid | matcha | hybrid | matcha564k | balmus |
+                          sigmatcha | sigmatcha484k | external (default: grid).
                           grid   = classic GPU 3D-grid conformational search (65k poses).
                           matcha = Matcha 2.0.0 + GNINA scoring/minimization on intact receptor
                                    followed by GPU flexible pocket refinement.
                           hybrid = merges Matcha 2.0.0 + GNINA and GPU grid pose pools
                                    before GPU flexible pocket refinement.
+                          matcha564k = New Matcha ch-564000 constrained docking.
+                          balmus = BALMUS two-level pocket-fragment EMA + GNINA.
+                          sigmatcha = SigMatcha / FragMatcha 330k EMA + gnina_fast.
+                          sigmatcha484k = SigMatcha no-leak EMA (484k / MOAD+CCD).
+                          external = load pre-ranked poses from --external-poses <sdf|dir>.
   --matcha                Shorthand for --dock-engine matcha.
   --hybrid                Shorthand for --dock-engine hybrid.
+  --matcha564k            Shorthand for --dock-engine matcha564k.
+  --balmus                Shorthand for --dock-engine balmus.
+  --sigmatcha             Shorthand for --dock-engine sigmatcha.
+  --sigmatcha484k         Shorthand for --dock-engine sigmatcha484k.
+  --external-poses <path> Multi-pose SDF file or directory of SDFs (selects external engine).
+  --stage3-mode <mode>    mininplace | redock (default: mininplace).
   --matcha-dir <path>     Matcha installation root (auto-detects /mnt/ligandpro/soft/drug_design/matcha).
   --matcha-samples <N>    Poses sampled per ligand by Matcha 2.0.0 (default: 40).
   --matcha-blind          Run blind whole-protein docking in Matcha (ignore box center).
+  --engine-repo <path>    Override source repository path for new ML Stage-1 engines.
+  --engine-checkpoint <p> Override checkpoint path for new ML Stage-1 engines.
+  --engine-config <path>  Override config / secondary checkpoint path for ML Stage-1 engines.
+  --engine-python <path>  Override Python interpreter for ML Stage-1 engines.
+  --engine-cache <path>   Override cache directory for ML Stage-1 engines.
 """
 
 
@@ -72,6 +89,13 @@ class CLIArgs:
     matcha_dir: str | None = None
     matcha_samples: int | None = None
     matcha_blind: bool = False
+    external_poses: str | None = None
+    engine_repo: str | None = None
+    engine_checkpoint: str | None = None
+    engine_config: str | None = None
+    engine_python: str | None = None
+    engine_cache: str | None = None
+    stage3_mode: str = "mininplace"
     jobname: str | None = None
     n_glide_cpus: int | None = None
     n_prime_cpus: int | None = None
@@ -101,6 +125,13 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-dock_engine", "--dock-engine", "--dock_engine", "--engine",
         "--matcha-dir", "--matcha_dir",
         "--matcha-samples", "--matcha_samples",
+        "--external-poses", "--external_poses", "-external_poses",
+        "--stage3-mode", "--stage3_mode",
+        "--engine-repo", "--engine_repo",
+        "--engine-checkpoint", "--engine_checkpoint",
+        "--engine-config", "--engine_config",
+        "--engine-python", "--engine_python",
+        "--engine-cache", "--engine_cache",
     }
     bool_flags = {
         "-remove_workdir", "--remove-workdir",
@@ -118,6 +149,10 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-fast", "--fast",
         "-matcha", "--matcha",
         "-hybrid", "--hybrid",
+        "-matcha564k", "--matcha564k",
+        "-balmus", "--balmus",
+        "-sigmatcha", "--sigmatcha",
+        "-sigmatcha484k", "--sigmatcha484k",
         "--matcha-blind", "--matcha_blind",
     }
 
@@ -156,13 +191,32 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                     raise SystemExit(f"cuda-ifd: invalid --scoring-mode {val!r} (expected auto|exact|gpu)")
                 res.scoring_mode = val.lower()
             elif low in ("-dock_engine", "--dock-engine", "--dock_engine", "--engine"):
-                if val.lower() not in ("grid", "matcha", "hybrid"):
-                    raise SystemExit(f"cuda-ifd: invalid --dock-engine {val!r} (expected grid|matcha|hybrid)")
+                valid_engines = ("grid", "matcha", "hybrid", "matcha564k", "balmus", "sigmatcha", "sigmatcha484k", "external")
+                if val.lower() not in valid_engines:
+                    raise SystemExit(f"cuda-ifd: invalid --dock-engine {val!r} (expected {'|'.join(valid_engines)})")
                 res.dock_engine = val.lower()
             elif low in ("--matcha-dir", "--matcha_dir"):
                 res.matcha_dir = val
             elif low in ("--matcha-samples", "--matcha_samples"):
                 res.matcha_samples = max(1, int(val))
+            elif low in ("--external-poses", "--external_poses", "-external_poses"):
+                res.external_poses = val
+                if res.dock_engine is None:
+                    res.dock_engine = "external"
+            elif low in ("--stage3-mode", "--stage3_mode"):
+                if val.lower() not in ("mininplace", "redock"):
+                    raise SystemExit(f"cuda-ifd: invalid --stage3-mode {val!r} (expected mininplace|redock)")
+                res.stage3_mode = val.lower()
+            elif low in ("--engine-repo", "--engine_repo"):
+                res.engine_repo = val
+            elif low in ("--engine-checkpoint", "--engine_checkpoint"):
+                res.engine_checkpoint = val
+            elif low in ("--engine-config", "--engine_config"):
+                res.engine_config = val
+            elif low in ("--engine-python", "--engine_python"):
+                res.engine_python = val
+            elif low in ("--engine-cache", "--engine_cache"):
+                res.engine_cache = val
             elif low in ("-out_dir", "--out-dir", "--out_dir"):
                 res.out_dir = val
             elif low in ("-jobname", "--jobname"):
@@ -192,6 +246,14 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 res.dock_engine = "matcha"
             elif low in ("-hybrid", "--hybrid"):
                 res.dock_engine = "hybrid"
+            elif low in ("-matcha564k", "--matcha564k"):
+                res.dock_engine = "matcha564k"
+            elif low in ("-balmus", "--balmus"):
+                res.dock_engine = "balmus"
+            elif low in ("-sigmatcha", "--sigmatcha"):
+                res.dock_engine = "sigmatcha"
+            elif low in ("-sigmatcha484k", "--sigmatcha484k"):
+                res.dock_engine = "sigmatcha484k"
             elif low in ("--matcha-blind", "--matcha_blind"):
                 res.matcha_blind = True
             else:
@@ -216,6 +278,13 @@ def build_matcha_config(args: CLIArgs):
         matcha_dir=args.matcha_dir,
         n_samples=args.matcha_samples,
         blind=True if args.matcha_blind else None,
+        external_poses=args.external_poses,
+        engine_repo=args.engine_repo,
+        engine_checkpoint=args.engine_checkpoint,
+        engine_config=args.engine_config,
+        engine_python=args.engine_python,
+        engine_cache=args.engine_cache,
+        stage3_mode=args.stage3_mode,
     )
 
 
@@ -399,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
                 n_glide_cpus=args.n_glide_cpus,
                 matcha_config=matcha_cfg,
                 precomputed_matcha_poses=precomputed_by_inp.get(str(inp_p.resolve())),
+                stage3_mode=args.stage3_mode,
                 debug=args.debug,
             )
         except Exception as exc:
