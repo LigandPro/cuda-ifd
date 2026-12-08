@@ -35,11 +35,22 @@ class MatchaConfig:
     matcha_dir: str | None = None
     n_samples: int | None = None
     blind: bool | None = None
+    external_poses: str | None = None
+    engine_repo: str | None = None
+    engine_checkpoint: str | None = None
+    engine_config: str | None = None
+    engine_python: str | None = None
+    engine_cache: str | None = None
+    stage3_mode: str | None = None
 
     def normalized_engine(self) -> str:
-        eng = (self.engine or "grid").strip().lower()
-        if eng not in ("grid", "matcha", "hybrid"):
-            raise ValueError(f"Unsupported docking engine: {self.engine!r} (expected grid, matcha, or hybrid)")
+        raw = self.engine
+        if not raw and self.external_poses:
+            raw = "external"
+        eng = (raw or "grid").strip().lower()
+        valid = ("grid", "matcha", "hybrid", "matcha564k", "balmus", "sigmatcha", "sigmatcha484k", "external")
+        if eng not in valid:
+            raise ValueError(f"Unsupported docking engine: {self.engine!r} (expected {', '.join(valid)})")
         return eng
 
 
@@ -64,6 +75,8 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
                 ku = k.upper()
                 if ku in ("DOCKING_ENGINE", "MATCHA_DIR", "MATCHA_SAMPLES", "MATCHA_BLIND"):
                     opts.setdefault(ku, v)
+                if ku in ("EXTERNAL_POSES", "STAGE3_MODE"):
+                    opts.setdefault(ku, v)
 
     if "DOCKING_ENGINE" in opts:
         cfg.engine = opts["DOCKING_ENGINE"].strip().lower()
@@ -73,6 +86,10 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
         cfg.n_samples = max(1, int(opts["MATCHA_SAMPLES"]))
     if "MATCHA_BLIND" in opts:
         cfg.blind = opts["MATCHA_BLIND"].strip().lower() in ("yes", "true", "1")
+    if "EXTERNAL_POSES" in opts:
+        cfg.external_poses = opts["EXTERNAL_POSES"].strip()
+    if "STAGE3_MODE" in opts:
+        cfg.stage3_mode = opts["STAGE3_MODE"].strip().lower()
 
     if cli_override is not None:
         if cli_override.engine is not None:
@@ -83,6 +100,20 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
             cfg.n_samples = cli_override.n_samples
         if cli_override.blind is not None:
             cfg.blind = cli_override.blind
+        if cli_override.external_poses is not None:
+            cfg.external_poses = cli_override.external_poses
+        if cli_override.engine_repo is not None:
+            cfg.engine_repo = cli_override.engine_repo
+        if cli_override.engine_checkpoint is not None:
+            cfg.engine_checkpoint = cli_override.engine_checkpoint
+        if cli_override.engine_config is not None:
+            cfg.engine_config = cli_override.engine_config
+        if cli_override.engine_python is not None:
+            cfg.engine_python = cli_override.engine_python
+        if cli_override.engine_cache is not None:
+            cfg.engine_cache = cli_override.engine_cache
+        if cli_override.stage3_mode is not None:
+            cfg.stage3_mode = cli_override.stage3_mode
 
     cfg.engine = cfg.normalized_engine()
     cfg.n_samples = 40 if cfg.n_samples is None else max(1, int(cfg.n_samples))

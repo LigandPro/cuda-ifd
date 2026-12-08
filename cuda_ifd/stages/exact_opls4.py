@@ -117,6 +117,7 @@ def _eval_single_glide_redock(
     opls_version: str,
     constraint_cfg: dict | None,
     schrod_root: str,
+    stage3_mode: str = "mininplace",
 ) -> dict | None:
     glide_bin = Path(schrod_root) / "glide"
     if not glide_bin.exists():
@@ -160,14 +161,17 @@ def _eval_single_glide_redock(
         if pg.returncode != 0 or not grid_zip.exists():
             return None
 
+        mode = (stage3_mode or "mininplace").strip().lower()
+        dock_method = "confgen" if mode == "redock" else "mininplace"
+        eff_cv_cutoff = cv_cutoff if mode == "redock" else max(float(cv_cutoff), 100.0)
         dk_lines = [
             f"GRIDFILE {grid_zip}",
             f"LIGANDFILE {lig_mae}",
-            "DOCKING_METHOD mininplace",
+            f"DOCKING_METHOD {dock_method}",
             f"PRECISION {precision.upper()}",
             f"LIG_VSCALE {lig_vscale:.3f}",
             f"LIG_CCUT {lig_ccut:.3f}",
-            f"CV_CUTOFF {cv_cutoff:.3f}",
+            f"CV_CUTOFF {eff_cv_cutoff:.3f}",
             f"FORCEFIELD {opls_version}",
             "POSES_PER_LIG 1",
         ]
@@ -223,6 +227,7 @@ def eval_glide_redock_exact_batch(
     opls_version: str = "OPLS4",
     constraint_cfg: dict | None = None,
     n_workers: int | None = None,
+    stage3_mode: str = "mininplace",
 ) -> list[dict | None]:
     """Evaluate exact official Schrodinger Glide OPLS4 mininplace scores in parallel."""
     if not refined_complexes:
@@ -245,6 +250,7 @@ def eval_glide_redock_exact_batch(
             opls_version,
             constraint_cfg,
             root,
+            stage3_mode=stage3_mode,
         )
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
