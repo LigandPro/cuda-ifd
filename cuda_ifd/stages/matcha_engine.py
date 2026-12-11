@@ -48,7 +48,7 @@ class MatchaConfig:
         if not raw and self.external_poses:
             raw = "external"
         eng = (raw or "grid").strip().lower()
-        valid = ("grid", "matcha", "hybrid", "matcha564k", "balmus", "sigmatcha", "sigmatcha484k", "external")
+        valid = ("grid", "glide", "matcha", "hybrid", "matcha564k", "balmus", "sigmatcha", "sigmatcha484k", "external")
         if eng not in valid:
             raise ValueError(f"Unsupported docking engine: {self.engine!r} (expected {', '.join(valid)})")
         return eng

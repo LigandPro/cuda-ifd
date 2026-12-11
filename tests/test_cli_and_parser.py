@@ -47,6 +47,24 @@ def test_cli_schrodinger_flags():
     assert args_exact.scoring_mode == "exact"
     assert args_exact.jobname == "testjob"
 
+    args_cfg = parse_schrodinger_args([
+        "--glide",
+        "--refine-engine", "prime",
+        "--refine-distance", "6.5",
+        "--refine-backbone",
+        "--refine-passes", "2",
+        "a.inp",
+    ])
+    assert args_cfg.dock_engine == "glide"
+    assert args_cfg.refine_engine == "prime"
+    assert abs(args_cfg.refine_distance - 6.5) < 1e-9
+    assert args_cfg.refine_backbone is True
+    assert args_cfg.refine_passes == 2
+
+    args_none = parse_schrodinger_args(["--dock-engine", "glide", "--refine-engine", "none", "a.inp"])
+    assert args_none.dock_engine == "glide"
+    assert args_none.refine_engine == "none"
+
 
 def test_medchem_inp_format():
     medchem_inp = """INPUT_FILE\t/tmp/6LUD.sdf

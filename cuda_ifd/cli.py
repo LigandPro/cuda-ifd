@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 USAGE_TEXT = """Usage: cuda-ifd [options] <jobname>.inp [<jobname2>.inp ...]
 
@@ -46,9 +46,10 @@ CUDA-IFD Extensions:
   -OUT_DIR, --out-dir <d> Output directory (default: CWD for single job, .inp dir for batch).
 
 ML & External Stage-1 Pose Engines:
-  --dock-engine <mode>    grid | matcha | hybrid | matcha564k | balmus |
+  --dock-engine <mode>    grid | glide | matcha | hybrid | matcha564k | balmus |
                           sigmatcha | sigmatcha484k | external (default: grid).
                           grid   = classic GPU 3D-grid conformational search (65k poses).
+                          glide  = official Schrodinger Glide SP softened initial docking.
                           matcha = Matcha 2.0.0 + GNINA scoring/minimization on intact receptor
                                    followed by GPU flexible pocket refinement.
                           hybrid = merges Matcha 2.0.0 + GNINA and GPU grid pose pools
@@ -64,8 +65,18 @@ ML & External Stage-1 Pose Engines:
   --balmus                Shorthand for --dock-engine balmus.
   --sigmatcha             Shorthand for --dock-engine sigmatcha.
   --sigmatcha484k         Shorthand for --dock-engine sigmatcha484k.
+  --glide                 Shorthand for --dock-engine glide (Schrodinger Glide Stage 1).
   --external-poses <path> Multi-pose SDF file or directory of SDFs (selects external engine).
   --stage3-mode <mode>    mininplace | redock (default: mininplace).
+
+Configurable Stage-2 Flexible Pocket Refinement:
+  --refine-engine <mode>  cuda | prime | none (default: cuda).
+                          cuda  = GPU MolProbity SIDE_PRED + union SITE_OPT (~10-15 s).
+                          prime = official Schrodinger CPU Prime SIDE_PRED + SITE_OPT.
+                          none  = skip receptor relaxation (rigid pocket scoring).
+  --refine-distance <A>   Override flexible side-chain shell radius in Angstroms (default: .inp / 5.0).
+  --refine-backbone       Also minimize backbone atoms inside the refinement shell.
+  --refine-passes <N>     Override number of Stage-2 refinement passes (default: .inp / 1).
   --matcha-dir <path>     Matcha installation root (auto-detects /mnt/ligandpro/soft/drug_design/matcha).
   --matcha-samples <N>    Poses sampled per ligand by Matcha 2.0.0 (default: 40).
   --matcha-blind          Run blind whole-protein docking in Matcha (ignore box center).
@@ -96,6 +107,10 @@ class CLIArgs:
     engine_python: str | None = None
     engine_cache: str | None = None
     stage3_mode: str = "mininplace"
+    refine_engine: str = "cuda"
+    refine_distance: float | None = None
+    refine_backbone: bool | None = None
+    refine_passes: int | None = None
     jobname: str | None = None
     n_glide_cpus: int | None = None
     n_prime_cpus: int | None = None
@@ -127,6 +142,9 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "--matcha-samples", "--matcha_samples",
         "--external-poses", "--external_poses", "-external_poses",
         "--stage3-mode", "--stage3_mode",
+        "--refine-engine", "--refine_engine",
+        "--refine-distance", "--refine_distance",
+        "--refine-passes", "--refine_passes",
         "--engine-repo", "--engine_repo",
         "--engine-checkpoint", "--engine_checkpoint",
         "--engine-config", "--engine_config",
@@ -153,6 +171,8 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-balmus", "--balmus",
         "-sigmatcha", "--sigmatcha",
         "-sigmatcha484k", "--sigmatcha484k",
+        "-glide", "--glide", "--glide-stage1",
+        "--refine-backbone", "--refine_backbone",
         "--matcha-blind", "--matcha_blind",
     }
 
@@ -191,7 +211,7 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                     raise SystemExit(f"cuda-ifd: invalid --scoring-mode {val!r} (expected auto|exact|gpu)")
                 res.scoring_mode = val.lower()
             elif low in ("-dock_engine", "--dock-engine", "--dock_engine", "--engine"):
-                valid_engines = ("grid", "matcha", "hybrid", "matcha564k", "balmus", "sigmatcha", "sigmatcha484k", "external")
+                valid_engines = ("grid", "glide", "matcha", "hybrid", "matcha564k", "balmus", "sigmatcha", "sigmatcha484k", "external")
                 if val.lower() not in valid_engines:
                     raise SystemExit(f"cuda-ifd: invalid --dock-engine {val!r} (expected {'|'.join(valid_engines)})")
                 res.dock_engine = val.lower()
@@ -207,6 +227,17 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 if val.lower() not in ("mininplace", "redock"):
                     raise SystemExit(f"cuda-ifd: invalid --stage3-mode {val!r} (expected mininplace|redock)")
                 res.stage3_mode = val.lower()
+            elif low in ("--refine-engine", "--refine_engine"):
+                if val.lower() not in ("cuda", "prime", "none"):
+                    raise SystemExit(f"cuda-ifd: invalid --refine-engine {val!r} (expected cuda|prime|none)")
+                res.refine_engine = val.lower()
+            elif low in ("--refine-distance", "--refine_distance"):
+                dist_v = float(val)
+                if dist_v <= 0.0:
+                    raise SystemExit(f"cuda-ifd: --refine-distance must be > 0, got {val!r}")
+                res.refine_distance = dist_v
+            elif low in ("--refine-passes", "--refine_passes"):
+                res.refine_passes = max(1, int(val))
             elif low in ("--engine-repo", "--engine_repo"):
                 res.engine_repo = val
             elif low in ("--engine-checkpoint", "--engine_checkpoint"):
@@ -254,6 +285,10 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 res.dock_engine = "sigmatcha"
             elif low in ("-sigmatcha484k", "--sigmatcha484k"):
                 res.dock_engine = "sigmatcha484k"
+            elif low in ("-glide", "--glide", "--glide-stage1"):
+                res.dock_engine = "glide"
+            elif low in ("--refine-backbone", "--refine_backbone"):
+                res.refine_backbone = True
             elif low in ("--matcha-blind", "--matcha_blind"):
                 res.matcha_blind = True
             else:
@@ -469,6 +504,10 @@ def main(argv: list[str] | None = None) -> int:
                 matcha_config=matcha_cfg,
                 precomputed_matcha_poses=precomputed_by_inp.get(str(inp_p.resolve())),
                 stage3_mode=args.stage3_mode,
+                refine_engine=args.refine_engine,
+                refine_distance=args.refine_distance,
+                refine_backbone=args.refine_backbone,
+                refine_passes=args.refine_passes,
                 debug=args.debug,
             )
         except Exception as exc:

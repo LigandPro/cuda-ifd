@@ -90,14 +90,30 @@ def mutate_residues_to_ala(st, res_labels: list[str]):
         return out
     label_set = set(res_labels)
     del_atoms = []
+    trimmed_res_keys: set[tuple[str, int, str]] = set()
     for res in out.residue:
         lbl = residue_label(res)
         if lbl in label_set and res.pdbres.strip() not in SKIP_TRIM_RES:
             for a in res.atom:
                 if a.pdbname.strip() not in BB_ATOMS:
                     del_atoms.append(a.index)
+            trimmed_res_keys.add((res.chain, res.resnum, res.inscode))
     if del_atoms:
         out.deleteAtoms(del_atoms)
+    if trimmed_res_keys:
+        cb_indices = []
+        for res in out.residue:
+            if (res.chain, res.resnum, res.inscode) in trimmed_res_keys:
+                res.pdbres = "ALA "
+                for a in res.atom:
+                    if a.pdbname.strip() == "CB":
+                        cb_indices.append(a.index)
+        if cb_indices:
+            try:
+                from schrodinger.structutils import build as sch_build
+                sch_build.add_hydrogens(out, atom_list=cb_indices)
+            except Exception:
+                pass
     return out
 
 
