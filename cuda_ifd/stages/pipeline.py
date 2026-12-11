@@ -21,6 +21,8 @@ from cuda_ifd.stages.docking import run_extended_initial_docking_gpu, run_glide_
 from cuda_ifd.stages.exact_opls4 import (
     eval_glide_redock_exact_batch,
     eval_prime_energy_exact_batch,
+    eval_prime_refine_exact_batch,
+    run_glide_initial_docking_exact,
 )
 from cuda_ifd.stages.flex_trim import (
     get_apo_receptor,
@@ -138,6 +140,10 @@ def run_ifd_pipeline(
     matcha_config: MatchaConfig | None = None,
     precomputed_matcha_poses: dict[int, tuple[list[dict], dict]] | None = None,
     stage3_mode: str | None = None,
+    refine_engine: str = "cuda",
+    refine_distance: float | None = None,
+    refine_backbone: bool | None = None,
+    refine_passes: int | None = None,
     debug: bool = False,
 ):
     """Run Standard/Extended/Membrane/Constrained/Covalent IFD on GPU with optional Matcha & exact OPLS4 scoring.
@@ -272,6 +278,9 @@ def run_ifd_pipeline(
     eff_matcha = parse_matcha_config_from_spec(spec, matcha_config)
     dock_engine = eff_matcha.engine
     eff_stage3_mode = (stage3_mode or eff_matcha.stage3_mode or "mininplace").strip().lower()
+    eff_refine_engine = (refine_engine or "cuda").strip().lower()
+    if eff_refine_engine not in ("cuda", "prime", "none"):
+        raise ValueError(f"Unsupported refine_engine: {refine_engine!r} (expected cuda|prime|none)")
     try:
         cocrystal_ref_lig = _extract_cocrystal_ligand(receptor_full, first_binding_site)
     except Exception:
@@ -291,7 +300,7 @@ def run_ifd_pipeline(
             break
 
     matcha_poses_by_idx: dict[int, tuple[list[dict], dict]] = {}
-    if dock_engine != "grid":
+    if dock_engine not in ("grid", "glide"):
         if apo_complete is None:
             try:
                 apo_complete = get_apo_receptor(receptor_full, first_binding_site)
@@ -444,6 +453,27 @@ def run_ifd_pipeline(
                             f"best_score={m_stats.get('best_score', 0.0):.2f} cnn={m_stats.get('best_cnn', 0.0):.2f}",
                         )
                     )
+                elif dock_engine == "glide":
+                    docked_poses = run_glide_initial_docking_exact(
+                        apo_mut,
+                        lig_st,
+                        cached_box_center,
+                        inner_box=float(p.get("INNERBOX", "10.0")),
+                        outer_box=28.0,
+                        recep_vscale=0.50,
+                        lig_vscale=0.50,
+                        opls_version=requested_opls,
+                        n_poses=max_ext_poses,
+                        constraint_cfg=cons_cfg.to_glide_dict() if cons_cfg.is_active() else None,
+                    )[:max_ext_poses]
+                    best_gs = docked_poses[0]["score"]["gscore"] if docked_poses else 0.0
+                    stage_timings.append(
+                        (
+                            "INITIAL_DOCKING_GLIDE",
+                            time.perf_counter() - ts,
+                            f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f} [schrodinger-glide]",
+                        )
+                    )
                 else:
                     grid_poses = run_extended_initial_docking_gpu(
                         apo_complete,
@@ -527,9 +557,10 @@ def run_ifd_pipeline(
                             cached_apo_dock = receptor_dock.copy()
                             apo_complete = receptor_full.copy()
                         if dock_engine not in ML_DIRECT_ENGINES:
-                            cached_rec_cff, _, _ = extract_opls_from_structure(
-                                cached_apo_dock, gpu_opls, assign_vsgb=False
-                            )
+                            if dock_engine != "glide":
+                                cached_rec_cff, _, _ = extract_opls_from_structure(
+                                    cached_apo_dock, gpu_opls, assign_vsgb=False
+                                )
 
                     m_poses_raw, m_stats = matcha_poses_by_idx.get(lig_idx, ([], {}))
                     extra = ""
@@ -555,6 +586,36 @@ def run_ifd_pipeline(
                                 time.perf_counter() - ts,
                                 f"{tag}poses={len(docked_poses)} pb4={m_stats.get('n_pb4', 0)}/{m_stats.get('n_raw', 0)} "
                                 f"best_score={m_stats.get('best_score', 0.0):.2f} cnn={m_stats.get('best_cnn', 0.0):.2f}{extra}",
+                            )
+                        )
+                    elif dock_engine == "glide":
+                        glide_poses = run_glide_initial_docking_exact(
+                            cached_apo_dock,
+                            lig_st,
+                            cached_box_center,
+                            inner_box=inner_box,
+                            outer_box=28.0,
+                            recep_vscale=r_vscale,
+                            recep_ccut=r_ccut,
+                            lig_vscale=l_vscale,
+                            lig_ccut=l_ccut,
+                            cv_cutoff=cv_cut,
+                            precision=precision,
+                            opls_version=requested_opls,
+                            n_poses=n_poses,
+                            constraint_cfg=cons_cfg.to_glide_dict() if cons_cfg.is_active() else None,
+                        )
+                        if active_cov_spec.enabled:
+                            glide_poses, covalent_meta = tether_and_filter_covalent_poses(
+                                glide_poses, apo_complete, lig_st, active_cov_spec
+                            )
+                        docked_poses = glide_poses[:n_poses]
+                        best_gs = docked_poses[0]["score"]["gscore"] if docked_poses else 0.0
+                        stage_timings.append(
+                            (
+                                f"{kind}_GLIDE_INIT",
+                                time.perf_counter() - ts,
+                                f"{tag}poses={len(docked_poses)} best_gscore={best_gs:.2f} [schrodinger-glide]{extra}",
                             )
                         )
                     else:
@@ -777,44 +838,102 @@ def run_ifd_pipeline(
                 dock_stage_seen += 1
 
             elif kind == "COMPILE_RESIDUE_LIST":
-                res_list_cutoff = float(p.get("DISTANCE_CUTOFF", "5.0"))
+                res_list_cutoff = float(refine_distance) if refine_distance is not None else float(p.get("DISTANCE_CUTOFF", "5.0"))
                 res_to_add = p.get("RESIDUES_TO_ADD", "")
                 res_to_omit = p.get("RESIDUES_TO_OMIT", "")
                 stage_timings.append(("COMPILE_RESIDUE_LIST", time.perf_counter() - ts, f"{tag}cutoff={res_list_cutoff}A"))
 
             elif kind in ("PRIME_REFINEMENT", "PRIME_SIDECHAIN", "PRIME_MINIMIZATION"):
-                n_passes = int(p.get("NUMBER_OF_PASSES", "1"))
-                refine_bb = p.get("REFINE_BACKBONE", "no").lower() in ("yes", "true", "1")
+                if refine_distance is not None:
+                    res_list_cutoff = float(refine_distance)
+                n_passes = int(refine_passes) if refine_passes is not None else int(p.get("NUMBER_OF_PASSES", "1"))
+                refine_bb = bool(refine_backbone) if refine_backbone is not None else (p.get("REFINE_BACKBONE", "no").lower() in ("yes", "true", "1"))
                 if apo_complete is None:
                     apo_complete = get_apo_receptor(receptor_full, first_binding_site)
                 active_membrane = detect_membrane_spec(apo_complete, p, base_dir=spec.base_dir)
                 if docked_poses:
-                    refined_complexes, _ = run_prime_refinement_batch_gpu(
-                        apo_complete,
-                        lig_st,
-                        docked_poses,
-                        distance_cutoff=res_list_cutoff,
-                        mutated_residues=mutated_residues,
-                        residues_to_add=res_to_add,
-                        residues_to_omit=res_to_omit,
-                        n_passes=n_passes,
-                        opls_version=gpu_opls,
-                        refine_backbone=refine_bb,
-                        device_id=device_id,
-                        membrane_spec=active_membrane,
-                        covalent_meta=covalent_meta,
-                    )
-                    for rank_idx, rc_item in enumerate(refined_complexes):
-                        rc_item["stage1_rank"] = rank_idx
-                    exact_prime_pending = bool(use_exact_schrodinger)
+                    if eff_refine_engine == "prime":
+                        refined_complexes = eval_prime_refine_exact_batch(
+                            apo_complete,
+                            lig_st,
+                            docked_poses,
+                            distance_cutoff=res_list_cutoff,
+                            mutated_residues=mutated_residues,
+                            residues_to_add=res_to_add,
+                            residues_to_omit=res_to_omit,
+                            opls_version=requested_opls,
+                            refine_backbone=refine_bb,
+                            use_membrane=active_membrane.enabled,
+                            membrane_params=active_membrane.to_dict(),
+                            covalent_meta=covalent_meta,
+                            n_workers=n_prime_cpus,
+                        )
+                        for rank_idx, rc_item in enumerate(refined_complexes):
+                            rc_item["stage1_rank"] = rank_idx
+                        exact_prime_pending = False
+                    elif eff_refine_engine == "none":
+                        tmpl = apo_complete.copy()
+                        n_rec = tmpl.atom_total
+                        lig_copy = lig_st.copy()
+                        for a in lig_copy.atom:
+                            a.chain = "Z"
+                            a.resnum = 999
+                        tmpl.extend(lig_copy)
+                        cff_sp, _, _ = extract_opls_from_structure(tmpl, gpu_opls, assign_vsgb=True, membrane_spec=active_membrane)
+                        base_xyz = np.array(tmpl.getXYZ(), dtype=np.float64)
+                        B = len(docked_poses)
+                        coords_b = np.repeat(base_xyz[None, :, :], B, axis=0)
+                        for b_idx, dp in enumerate(docked_poses):
+                            coords_b[b_idx, n_rec:, :] = dp["coords"]
+                        _, sp_energies = cff_sp.minimize_batch_gpu(
+                            coords_b, mobile_batch=np.zeros((B, tmpl.atom_total), dtype=np.int32),
+                            max_iters=0, grad_tol=1.0, use_vsgb=1, nb_cutoff=40.0, device_id=device_id, fast=True,
+                        )
+                        refined_complexes = []
+                        for b_idx, dp in enumerate(docked_poses):
+                            cplx_b = tmpl.copy()
+                            cplx_b.setXYZ(coords_b[b_idx])
+                            pe_val = float(sp_energies[b_idx]["total"])
+                            cplx_b.property["r_psp_Prime_Energy"] = pe_val
+                            refined_complexes.append({
+                                "complex_st": cplx_b,
+                                "receptor_st": apo_complete.copy(),
+                                "ligand_coords": np.array(dp["coords"], dtype=np.float64).copy(),
+                                "prime_energy": pe_val,
+                                "energy_breakdown": sp_energies[b_idx],
+                                "initial_dock": dp["score"],
+                                "active_residues": [],
+                                "stage1_rank": b_idx,
+                            })
+                        exact_prime_pending = bool(use_exact_schrodinger)
+                    else:
+                        refined_complexes, _ = run_prime_refinement_batch_gpu(
+                            apo_complete,
+                            lig_st,
+                            docked_poses,
+                            distance_cutoff=res_list_cutoff,
+                            mutated_residues=mutated_residues,
+                            residues_to_add=res_to_add,
+                            residues_to_omit=res_to_omit,
+                            n_passes=n_passes,
+                            opls_version=gpu_opls,
+                            refine_backbone=refine_bb,
+                            device_id=device_id,
+                            membrane_spec=active_membrane,
+                            covalent_meta=covalent_meta,
+                        )
+                        for rank_idx, rc_item in enumerate(refined_complexes):
+                            rc_item["stage1_rank"] = rank_idx
+                        exact_prime_pending = bool(use_exact_schrodinger)
                 else:
                     refined_complexes = []
                     exact_prime_pending = False
                 min_pe = min((x["prime_energy"] for x in refined_complexes), default=0.0)
                 mem_tag = f" [membrane z={active_membrane.z_min:.1f}..{active_membrane.z_max:.1f}]" if active_membrane.enabled else ""
                 cov_tag = " [covalent]" if covalent_meta is not None else ""
+                ref_tag = f" [refine={eff_refine_engine} r={res_list_cutoff:.1f}A{' bb' if refine_bb else ''}]"
                 stage_timings.append(
-                    (kind, time.perf_counter() - ts, f"{tag}complexes={len(refined_complexes)} min_PrimeE={min_pe:.2f}{mem_tag}{cov_tag}")
+                    (kind, time.perf_counter() - ts, f"{tag}complexes={len(refined_complexes)} min_PrimeE={min_pe:.2f}{ref_tag}{mem_tag}{cov_tag}")
                 )
 
             elif kind == "SORT_AND_FILTER":
@@ -933,4 +1052,5 @@ def run_ifd_pipeline(
         "records": all_final_records,
         "out_dir": str(out_path),
         "dock_engine": dock_engine,
+        "refine_engine": eff_refine_engine,
     }

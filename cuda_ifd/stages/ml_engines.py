@@ -21,6 +21,7 @@ from cuda_ifd.stages.matcha_engine import (
 
 VALID_DOCK_ENGINES = (
     "grid",
+    "glide",
     "matcha",
     "hybrid",
     "matcha564k",
