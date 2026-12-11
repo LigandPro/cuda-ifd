@@ -35,6 +35,9 @@ class MatchaConfig:
     matcha_dir: str | None = None
     n_samples: int | None = None
     blind: bool | None = None
+    scorer: str | None = None
+    gnina_workers: int | None = None
+    run_filters: bool | None = None
     external_poses: str | None = None
     engine_repo: str | None = None
     engine_checkpoint: str | None = None
@@ -58,7 +61,7 @@ class MatchaConfig:
 class MatchaRuntime:
     python_bin: Path
     checkpoints_dir: Path
-    gnina_bin: Path
+    gnina_bin: Path | None
     matcha_repo: Path | None
     hf_home: Path | None
     cache_dir: Path
@@ -73,7 +76,15 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
         if getattr(stg, "kind", "") in ("INITIAL_DOCKING", "GLIDE_DOCKING2", "COVALENT_DOCKING"):
             for k, v in stg.params.items():
                 ku = k.upper()
-                if ku in ("DOCKING_ENGINE", "MATCHA_DIR", "MATCHA_SAMPLES", "MATCHA_BLIND"):
+                if ku in (
+                    "DOCKING_ENGINE",
+                    "MATCHA_DIR",
+                    "MATCHA_SAMPLES",
+                    "MATCHA_BLIND",
+                    "MATCHA_SCORER",
+                    "MATCHA_GNINA_WORKERS",
+                    "MATCHA_FILTERS",
+                ):
                     opts.setdefault(ku, v)
                 if ku in ("EXTERNAL_POSES", "STAGE3_MODE"):
                     opts.setdefault(ku, v)
@@ -86,6 +97,12 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
         cfg.n_samples = max(1, int(opts["MATCHA_SAMPLES"]))
     if "MATCHA_BLIND" in opts:
         cfg.blind = opts["MATCHA_BLIND"].strip().lower() in ("yes", "true", "1")
+    if "MATCHA_SCORER" in opts:
+        cfg.scorer = opts["MATCHA_SCORER"].strip().lower()
+    if "MATCHA_GNINA_WORKERS" in opts:
+        cfg.gnina_workers = max(1, int(opts["MATCHA_GNINA_WORKERS"]))
+    if "MATCHA_FILTERS" in opts:
+        cfg.run_filters = opts["MATCHA_FILTERS"].strip().lower() in ("yes", "true", "1")
     if "EXTERNAL_POSES" in opts:
         cfg.external_poses = opts["EXTERNAL_POSES"].strip()
     if "STAGE3_MODE" in opts:
@@ -100,6 +117,12 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
             cfg.n_samples = cli_override.n_samples
         if cli_override.blind is not None:
             cfg.blind = cli_override.blind
+        if cli_override.scorer is not None:
+            cfg.scorer = cli_override.scorer
+        if cli_override.gnina_workers is not None:
+            cfg.gnina_workers = cli_override.gnina_workers
+        if cli_override.run_filters is not None:
+            cfg.run_filters = cli_override.run_filters
         if cli_override.external_poses is not None:
             cfg.external_poses = cli_override.external_poses
         if cli_override.engine_repo is not None:
@@ -116,8 +139,14 @@ def parse_matcha_config_from_spec(spec: Any, cli_override: MatchaConfig | None =
             cfg.stage3_mode = cli_override.stage3_mode
 
     cfg.engine = cfg.normalized_engine()
-    cfg.n_samples = 40 if cfg.n_samples is None else max(1, int(cfg.n_samples))
+    cfg.n_samples = 20 if cfg.n_samples is None else max(1, int(cfg.n_samples))
     cfg.blind = False if cfg.blind is None else bool(cfg.blind)
+    scorer_val = (cfg.scorer or "gnina_fast").strip().lower()
+    if scorer_val not in ("gnina_fast", "gnina", "none"):
+        raise ValueError(f"Unsupported Matcha scorer: {cfg.scorer!r} (expected gnina_fast|gnina|none)")
+    cfg.scorer = scorer_val
+    cfg.gnina_workers = 8 if cfg.gnina_workers is None else max(1, int(cfg.gnina_workers))
+    cfg.run_filters = False if cfg.run_filters is None else bool(cfg.run_filters)
     return cfg
 
 
@@ -166,7 +195,8 @@ def resolve_matcha_runtime(cfg: MatchaConfig) -> MatchaRuntime:
         if g.exists():
             gnina_bin = g
             break
-    if gnina_bin is None:
+    scorer_mode = (cfg.scorer or "gnina_fast").strip().lower()
+    if gnina_bin is None and scorer_mode != "none":
         raise FileNotFoundError(
             "Could not find GNINA binary required for Matcha 2.0.0 scoring. "
             "Expected /mnt/ligandpro/soft/drug_design/matcha/bin/gnina."
@@ -618,8 +648,26 @@ def run_matcha_batch(
     max_poses_per_lig: int = 20,
     debug: bool = False,
 ) -> tuple[dict[str, tuple[list[dict[str, Any]], dict[str, Any]]], dict[str, Any]]:
-    if not lig_items:
-        return {}, {"esm_cache_hit": False, "n_ligands": 0, "wall_time_s": 0.0}
+    multi_items = [{**item, "receptor_st": receptor_st, "receptor_key": "shared"} for item in lig_items]
+    return run_matcha_multi_receptor_batch(
+        multi_items,
+        cfg,
+        device_id=device_id,
+        max_poses_per_lig=max_poses_per_lig,
+        debug=debug,
+    )
+
+
+def run_matcha_multi_receptor_batch(
+    items: list[dict[str, Any]],
+    cfg: MatchaConfig,
+    *,
+    device_id: int = 0,
+    max_poses_per_lig: int = 20,
+    debug: bool = False,
+) -> tuple[dict[str, tuple[list[dict[str, Any]], dict[str, Any]]], dict[str, Any]]:
+    if not items:
+        return {}, {"esm_cache_hit": False, "n_ligands": 0, "n_receptors": 0, "wall_time_s": 0.0}
 
     runtime = resolve_matcha_runtime(cfg)
     worker_script = Path(__file__).resolve().with_name("matcha_worker.py")
@@ -629,29 +677,47 @@ def run_matcha_batch(
     t0 = time.perf_counter()
     tmp_root = Path(tempfile.mkdtemp(prefix="cuda_ifd_matcha_"))
     try:
-        rec_pdb = tmp_root / "receptor_intact.pdb"
-        _export_receptor_pdb(receptor_st, rec_pdb)
+        rec_paths: dict[str, Path] = {}
+        first_rec_pdb: Path | None = None
 
         lig_entries = []
         lig_map: dict[str, dict[str, Any]] = {}
-        for item in lig_items:
+        for item in items:
             uid = str(item["uid"])
+            rec_st = item["receptor_st"]
+            rec_key = str(item.get("receptor_key", f"rec_{id(rec_st)}"))
+            if rec_key not in rec_paths:
+                rec_pdb = tmp_root / f"receptor_{len(rec_paths):04d}.pdb"
+                _export_receptor_pdb(rec_st, rec_pdb)
+                rec_paths[rec_key] = rec_pdb
+                if first_rec_pdb is None:
+                    first_rec_pdb = rec_pdb
             lig_st = item["lig_st"]
             sdf_path = tmp_root / f"{uid}.sdf"
             _export_ligand_heavy_sdf(lig_st, sdf_path)
             center = item.get("box_center")
             center_list = [float(x) for x in center] if (center is not None and not cfg.blind) else None
-            lig_entries.append({"uid": uid, "sdf_path": str(sdf_path), "box_center": center_list})
+            lig_entries.append(
+                {
+                    "uid": uid,
+                    "receptor_pdb": str(rec_paths[rec_key]),
+                    "sdf_path": str(sdf_path),
+                    "box_center": center_list,
+                }
+            )
             lig_map[uid] = item
 
-        n_samples = max(int(cfg.n_samples or 40), int(max_poses_per_lig))
+        n_samples = max(int(cfg.n_samples or 20), int(max_poses_per_lig))
+        scorer_mode = (cfg.scorer or "gnina_fast").strip().lower()
+        gnina_workers = max(1, int(cfg.gnina_workers or 8))
+        run_filters = bool(cfg.run_filters)
         out_json = tmp_root / "matcha_output.json"
         out_npz = tmp_root / "matcha_coords.npz"
         spec_json = tmp_root / "matcha_spec.json"
         spec_payload = {
-            "receptor_pdb": str(rec_pdb),
+            "receptor_pdb": str(first_rec_pdb),
             "checkpoints_dir": str(runtime.checkpoints_dir),
-            "gnina_bin": str(runtime.gnina_bin),
+            "gnina_bin": str(runtime.gnina_bin) if runtime.gnina_bin else None,
             "matcha_repo": str(runtime.matcha_repo) if runtime.matcha_repo else None,
             "hf_home": str(runtime.hf_home) if runtime.hf_home else None,
             "cache_dir": str(runtime.cache_dir),
@@ -661,6 +727,9 @@ def run_matcha_batch(
             "run_name": "cuda_ifd_matcha",
             "n_samples": n_samples,
             "blind": bool(cfg.blind),
+            "scorer": scorer_mode,
+            "gnina_workers": gnina_workers,
+            "run_filters": run_filters,
             "ligands": lig_entries,
         }
         spec_json.write_text(json.dumps(spec_payload, indent=2))
@@ -714,7 +783,10 @@ def run_matcha_batch(
             "wall_time_s": time.perf_counter() - t0,
             "blind": bool(payload.get("blind", cfg.blind)),
             "n_samples": n_samples,
-            "n_ligands": len(lig_items),
+            "n_ligands": len(items),
+            "n_receptors": len(rec_paths),
+            "scorer": scorer_mode,
+            "run_filters": run_filters,
         }
         return results, batch_meta
     finally:

@@ -79,6 +79,14 @@ STAGE GLIDE_DOCKING2
     cfg = parse_matcha_config_from_spec(spec, build_matcha_config(args_plain))
     assert cfg.engine == "matcha"
     assert cfg.n_samples == 48
+    assert cfg.scorer == "gnina_fast"
+    assert cfg.gnina_workers == 8
+    assert cfg.run_filters is False
+
+    cfg_defaults = parse_matcha_config_from_spec(type("S", (), {"options": {}, "stages": []})(), None)
+    assert cfg_defaults.n_samples == 20
+    assert cfg_defaults.scorer == "gnina_fast"
+    assert cfg_defaults.run_filters is False
 
     args_grid = parse_schrodinger_args(["--dock-engine", "grid", str(p)])
     cfg_grid = parse_matcha_config_from_spec(spec, build_matcha_config(args_grid))

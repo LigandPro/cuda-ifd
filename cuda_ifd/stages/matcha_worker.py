@@ -32,9 +32,8 @@ def _configure_env(spec: dict[str, Any]) -> None:
     os.environ.setdefault("PYTHONWARNINGS", "ignore")
 
 
-def _compute_or_load_receptor_esm(
-    receptor_pdb: Path,
-    molecule_uids: list[str],
+def _compute_or_load_receptors_esm(
+    uid_to_receptor: dict[str, Path],
     conf: Any,
     cache_dir: Path,
 ) -> tuple[bool, float]:
@@ -45,66 +44,76 @@ def _compute_or_load_receptor_esm(
     from matcha.utils.paths import get_sequences_path, get_esm_embeddings_path
 
     t0 = time.perf_counter()
-    chain_sequences = get_structure_from_file(str(receptor_pdb))
-    if not chain_sequences:
-        raise RuntimeError(f"Matcha could not extract any protein CA chains from {receptor_pdb}")
-
-    seq_key = "\n".join(chain_sequences)
-    seq_hash = hashlib.sha256(seq_key.encode("utf-8")).hexdigest()[:20]
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_file = cache_dir / f"esm2_t12_35M_{seq_hash}.pt"
+    unique_receptors = sorted(set(uid_to_receptor.values()), key=str)
+    rec_seqs: dict[Path, list[str]] = {}
+    rec_embs: dict[Path, list[Any]] = {}
+    misses: list[tuple[Path, str, Path]] = []
+    all_hits = True
 
-    chain_embs: list[Any] | None = None
-    cache_hit = False
-    if cache_file.exists():
-        try:
-            payload = torch.load(str(cache_file), map_location="cpu", weights_only=False)
-            if (
-                isinstance(payload, dict)
-                and payload.get("sequences") == chain_sequences
-                and isinstance(payload.get("embeddings"), list)
-                and len(payload["embeddings"]) == len(chain_sequences)
-            ):
-                chain_embs = payload["embeddings"]
-                cache_hit = True
-        except Exception:
-            chain_embs = None
+    for rec_pdb in unique_receptors:
+        chain_sequences = get_structure_from_file(str(rec_pdb))
+        if not chain_sequences:
+            raise RuntimeError(f"Matcha could not extract any protein CA chains from {rec_pdb}")
+        rec_seqs[rec_pdb] = chain_sequences
+        seq_hash = hashlib.sha256("\n".join(chain_sequences).encode("utf-8")).hexdigest()[:20]
+        cache_file = cache_dir / f"esm2_t12_35M_{seq_hash}.pt"
+        loaded = None
+        if cache_file.exists():
+            try:
+                payload = torch.load(str(cache_file), map_location="cpu", weights_only=False)
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("sequences") == chain_sequences
+                    and isinstance(payload.get("embeddings"), list)
+                    and len(payload["embeddings"]) == len(chain_sequences)
+                ):
+                    loaded = payload["embeddings"]
+            except Exception:
+                loaded = None
+        if loaded is not None:
+            rec_embs[rec_pdb] = loaded
+        else:
+            all_hits = False
+            misses.append((rec_pdb, seq_hash, cache_file))
 
-    if chain_embs is None:
+    if misses:
         model_checkpoint = "facebook/esm2_t12_35M_UR50D"
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         tokenizer = AutoTokenizer.from_pretrained(model_checkpoint)
         model = AutoModelForMaskedLM.from_pretrained(model_checkpoint)
         model.eval()
         model.to(device=device)
-        tokens = get_tokens(chain_sequences, tokenizer)
-        chain_embs = get_embeddings_residue(tokens=tokens, esm_model=model, device=device)
+        for rec_pdb, seq_hash, cache_file in misses:
+            chain_sequences = rec_seqs[rec_pdb]
+            tokens = get_tokens(chain_sequences, tokenizer)
+            chain_embs = get_embeddings_residue(tokens=tokens, esm_model=model, device=device)
+            rec_embs[rec_pdb] = chain_embs
+            tmp_cache = cache_dir / f".esm2_t12_35M_{seq_hash}.{os.getpid()}.tmp.pt"
+            try:
+                torch.save({"sequences": chain_sequences, "embeddings": chain_embs}, str(tmp_cache))
+                os.replace(str(tmp_cache), str(cache_file))
+            except Exception:
+                if tmp_cache.exists():
+                    tmp_cache.unlink(missing_ok=True)
         del model
         del tokenizer
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()
 
-        tmp_cache = cache_dir / f".esm2_t12_35M_{seq_hash}.{os.getpid()}.tmp.pt"
-        try:
-            torch.save({"sequences": chain_sequences, "embeddings": chain_embs}, str(tmp_cache))
-            os.replace(str(tmp_cache), str(cache_file))
-        except Exception:
-            if tmp_cache.exists():
-                tmp_cache.unlink(missing_ok=True)
-
     os.makedirs(conf.data_folder, exist_ok=True)
     id2seq: dict[str, str] = {}
     emb_dict: dict[str, Any] = {}
-    for uid in molecule_uids:
-        for ch_idx, (seq, emb) in enumerate(zip(chain_sequences, chain_embs)):
+    for uid, rec_pdb in uid_to_receptor.items():
+        for ch_idx, (seq, emb) in enumerate(zip(rec_seqs[rec_pdb], rec_embs[rec_pdb])):
             k = f"{uid}_chain_{ch_idx}"
             id2seq[k] = seq
             emb_dict[k] = emb
 
     save_json(id2seq, get_sequences_path("any_conf", conf))
     torch.save(emb_dict, get_esm_embeddings_path("any_conf", conf))
-    return cache_hit, time.perf_counter() - t0
+    return all_hits, time.perf_counter() - t0
 
 
 def _extract_heavy_from_mol(mol: Any) -> tuple[np.ndarray, list[int], list[list[Any]]]:
@@ -165,16 +174,19 @@ def run_worker(spec_path: Path) -> None:
     from matcha.scoring import create_scorer, get_composite_score
     from matcha.utils.inference_utils import compute_fast_filters_from_sdf, run_v2_inference_pipeline
 
-    receptor_pdb = Path(spec["receptor_pdb"]).resolve()
+    default_receptor_pdb = Path(spec["receptor_pdb"]).resolve() if spec.get("receptor_pdb") else None
     checkpoints_dir = Path(spec["checkpoints_dir"]).resolve()
-    gnina_bin = str(spec["gnina_bin"])
+    gnina_bin = str(spec["gnina_bin"]) if spec.get("gnina_bin") else None
     work_dir = Path(spec["work_dir"]).resolve()
     cache_dir = Path(spec["cache_dir"]).resolve()
     out_json = Path(spec["out_json"]).resolve()
     out_npz = Path(spec["out_npz"]).resolve()
 
-    n_samples = int(spec.get("n_samples", 40))
+    n_samples = int(spec.get("n_samples", 20))
     blind = bool(spec.get("blind", False))
+    scorer_mode = str(spec.get("scorer", "gnina_fast")).strip().lower()
+    gnina_workers = max(1, int(spec.get("gnina_workers", 8)))
+    run_filters = bool(spec.get("run_filters", False))
     ligands = list(spec["ligands"])
     run_name = str(spec.get("run_name", "cuda_ifd_matcha"))
 
@@ -182,11 +194,15 @@ def run_worker(spec_path: Path) -> None:
     dataset_dir.mkdir(parents=True, exist_ok=True)
 
     molecule_uids: list[str] = []
+    uid_to_receptor: dict[str, Path] = {}
     pocket_centers: dict[str, list[dict[str, Any]]] = {}
     any_center = False
 
     for item in ligands:
         uid = str(item["uid"])
+        item_rec = Path(item["receptor_pdb"]).resolve() if item.get("receptor_pdb") else default_receptor_pdb
+        if item_rec is None:
+            raise ValueError(f"Missing receptor_pdb for ligand {uid}")
         sdf_src = Path(item["sdf_path"]).resolve()
         sample_dir = dataset_dir / uid
         sample_dir.mkdir(parents=True, exist_ok=True)
@@ -194,12 +210,13 @@ def run_worker(spec_path: Path) -> None:
         prot_dst = sample_dir / f"{uid}_protein.pdb"
         if not prot_dst.exists():
             try:
-                os.symlink(receptor_pdb, prot_dst)
+                os.symlink(item_rec, prot_dst)
             except OSError:
-                shutil.copyfile(receptor_pdb, prot_dst)
+                shutil.copyfile(item_rec, prot_dst)
 
         shutil.copyfile(sdf_src, sample_dir / f"{uid}_ligand.sdf")
         molecule_uids.append(uid)
+        uid_to_receptor[uid] = item_rec
 
         center = item.get("box_center")
         if (not blind) and center is not None:
@@ -230,8 +247,8 @@ def run_worker(spec_path: Path) -> None:
         },
     )
 
-    esm_cache_hit, esm_time_s = _compute_or_load_receptor_esm(
-        receptor_pdb, molecule_uids, conf, cache_dir
+    esm_cache_hit, esm_time_s = _compute_or_load_receptors_esm(
+        uid_to_receptor, conf, cache_dir
     )
 
     t_inf = time.perf_counter()
@@ -249,22 +266,54 @@ def run_worker(spec_path: Path) -> None:
     sdf_raw_dir = preds_root / "sdf_predictions"
     sdf_min_dir = preds_root / "minimized_sdf_predictions"
 
-    t_gnina = time.perf_counter()
-    scorer = create_scorer("gnina", scorer_path=gnina_bin, minimize=True)
-    scorer.score_poses(
-        str(receptor_pdb),
-        str(sdf_raw_dir),
-        str(sdf_min_dir),
-        device=0,
-        workers=min(4, max(1, len(molecule_uids))),
-    )
-    gnina_time_s = time.perf_counter() - t_gnina
+    gnina_time_s = 0.0
+    if scorer_mode != "none" and gnina_bin:
+        t_gnina = time.perf_counter()
+        minimize_flag = scorer_mode == "gnina"
+        scorer = create_scorer("gnina", scorer_path=gnina_bin, minimize=minimize_flag)
+        sdf_min_dir.mkdir(parents=True, exist_ok=True)
+        rec_groups: dict[Path, list[str]] = {}
+        for uid, rec_p in uid_to_receptor.items():
+            rec_groups.setdefault(rec_p, []).append(uid)
+        if len(rec_groups) == 1:
+            only_rec = next(iter(rec_groups))
+            scorer.score_poses(
+                str(only_rec),
+                str(sdf_raw_dir),
+                str(sdf_min_dir),
+                device=0,
+                workers=min(gnina_workers, max(1, len(molecule_uids))),
+            )
+        else:
+            for g_idx, (rec_p, g_uids) in enumerate(rec_groups.items()):
+                sub_in = work_dir / f"gnina_in_{g_idx:04d}"
+                sub_in.mkdir(parents=True, exist_ok=True)
+                for uid in g_uids:
+                    src_sdf = sdf_raw_dir / f"{uid}.sdf"
+                    if src_sdf.exists():
+                        dst_sdf = sub_in / f"{uid}.sdf"
+                        if not dst_sdf.exists():
+                            try:
+                                os.symlink(src_sdf, dst_sdf)
+                            except OSError:
+                                shutil.copyfile(src_sdf, dst_sdf)
+                scorer.score_poses(
+                    str(rec_p),
+                    str(sub_in),
+                    str(sdf_min_dir),
+                    device=0,
+                    workers=min(gnina_workers, max(1, len(g_uids))),
+                )
+        gnina_time_s = time.perf_counter() - t_gnina
 
-    t_flt = time.perf_counter()
-    compute_fast_filters_from_sdf(conf, run_name, sdf_type="minimized", n_preds_to_use=n_samples)
-    flt_time_s = time.perf_counter() - t_flt
+    flt_time_s = 0.0
+    if run_filters:
+        t_flt = time.perf_counter()
+        sdf_kind = "minimized" if (scorer_mode != "none" and sdf_min_dir.exists()) else "raw"
+        compute_fast_filters_from_sdf(conf, run_name, sdf_type=sdf_kind, n_preds_to_use=n_samples)
+        flt_time_s = time.perf_counter() - t_flt
 
-    filters_path = preds_root / "filters_results_minimized.json"
+    filters_path = preds_root / ("filters_results_minimized.json" if scorer_mode != "none" else "filters_results_raw.json")
     pb_filters: dict[str, Any] = json.loads(filters_path.read_text()) if filters_path.exists() else {}
 
     npz_arrays: dict[str, np.ndarray] = {}
@@ -295,12 +344,17 @@ def run_worker(spec_path: Path) -> None:
             if len(elems) != len(heavy_elements):
                 continue
 
-            try:
-                gnina_score = float(get_composite_score(mol))
-            except Exception:
-                gnina_score = float("inf")
-            cnn_score = float(mol.GetProp("CNNscore")) if mol.HasProp("CNNscore") else 0.0
-            min_aff = float(mol.GetProp("minimizedAffinity")) if mol.HasProp("minimizedAffinity") else 0.0
+            if scorer_mode == "none":
+                gnina_score = float(s_idx)
+                cnn_score = max(0.01, 1.0 - 0.02 * s_idx)
+                min_aff = -8.0 + 0.05 * s_idx
+            else:
+                try:
+                    gnina_score = float(get_composite_score(mol))
+                except Exception:
+                    gnina_score = float(s_idx)
+                cnn_score = float(mol.GetProp("CNNscore")) if mol.HasProp("CNNscore") else 0.0
+                min_aff = float(mol.GetProp("minimizedAffinity")) if mol.HasProp("minimizedAffinity") else 0.0
 
             def _fget(key: str, default: Any) -> Any:
                 arr = fdata.get(key, [])
