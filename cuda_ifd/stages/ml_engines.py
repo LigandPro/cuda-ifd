@@ -420,16 +420,15 @@ def _run_balmus_single(
     return sdfs[0]
 
 
-def _run_sigmatcha_single(
+def _run_sigmatcha_batch(
     engine: str,
-    rec_pdb: Path,
-    lig_sdf: Path,
+    staged_items: list[dict[str, Any]],
     work_dir: Path,
     cfg: MatchaConfig,
     device_id: int,
     n_samples: int,
     debug: bool,
-) -> tuple[list[dict[str, Any]], np.ndarray, list[int], list[list[int]]]:
+) -> dict[str, tuple[list[dict[str, Any]], np.ndarray, list[int], list[list[int]]]]:
     paths = DEFAULT_ENGINE_PATHS[engine]
     tag = engine.upper()
     repo = _resolve_existing_path(cfg.engine_repo, f"CUDA_IFD_{tag}_REPO", paths["repo"], f"{engine} repo", "--engine-repo")
@@ -437,10 +436,19 @@ def _run_sigmatcha_single(
     py_bin = _resolve_existing_path(cfg.engine_python, f"CUDA_IFD_{tag}_PYTHON", paths["python"], f"{engine} python", "--engine-python")
     site_pkg = _resolve_optional_path(None, f"CUDA_IFD_{tag}_SITE_PACKAGES", paths["site_packages"])
 
-    data_dir = work_dir / "sig_data" / "target"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(rec_pdb, data_dir / "target_protein.pdb")
-    shutil.copy2(lig_sdf, data_dir / "target_ligand.sdf")
+    data_root = work_dir / "sig_data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    for it in staged_items:
+        uid = str(it["uid"])
+        tdir = data_root / uid
+        tdir.mkdir(parents=True, exist_ok=True)
+        rec_dst = tdir / f"{uid}_protein.pdb"
+        if not rec_dst.exists():
+            try:
+                os.symlink(Path(it["rec_pdb"]).resolve(), rec_dst)
+            except OSError:
+                shutil.copy2(it["rec_pdb"], rec_dst)
+        shutil.copy2(it["lig_sdf"], tdir / f"{uid}_ligand.sdf")
     out_dir = work_dir / "sig_out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -455,39 +463,52 @@ def _run_sigmatcha_single(
         str(repo / "inference_eval.py"),
         "--run-dir", str(ckpt.parent if ckpt.name.startswith("checkpoint-") else ckpt),
         "--checkpoint", str(ckpt),
-        "--data-dir", str(work_dir / "sig_data"),
+        "--data-dir", str(data_root),
         "--output-dir", str(out_dir),
         "--num-samples", str(n_samples),
     ]
     _run_subprocess(cmd, env, work_dir, engine, debug)
-    npz_files = sorted(out_dir.rglob("poses.npz"))
-    if not npz_files:
-        sdfs = sorted(out_dir.rglob("*.sdf"))
-        if sdfs:
-            return parse_v2000_sdf_heavy(sdfs[0])
-        raise RuntimeError(f"{engine} produced neither poses.npz nor SDF in {out_dir}")
 
-    _, _, heavy_elems, heavy_bonds = parse_v2000_sdf_heavy(lig_sdf)
-    npz = np.load(str(npz_files[0]), allow_pickle=True)
-    coords_key = next((k for k in ("coords", "poses", "target") if k in npz), list(npz.keys())[0])
-    coords_stack = np.asarray(npz[coords_key], dtype=np.float64)
-    if coords_stack.ndim == 2:
-        coords_stack = coords_stack[None, ...]
-    meta_list = [
-        {
-            "ranking_score": float(i),
-            "cnn_score": max(0.01, 1.0 - 0.02 * i),
-            "minimized_affinity": -8.5 + 0.05 * i,
-            "pb_passed_count": 4,
-            "not_far": True,
-            "no_int_clash": True,
-            "no_clash": True,
-            "no_vol_clash": True,
-            "intramol_valid": True,
-        }
-        for i in range(coords_stack.shape[0])
-    ]
-    return meta_list, coords_stack, heavy_elems, heavy_bonds
+    npz_files = sorted(out_dir.rglob("poses.npz"))
+    npz = np.load(str(npz_files[0]), allow_pickle=True) if npz_files else None
+    sdf_by_stem = {p.stem: p for p in sorted(out_dir.rglob("*.sdf"))}
+
+    parsed: dict[str, tuple[list[dict[str, Any]], np.ndarray, list[int], list[list[int]]]] = {}
+    for it in staged_items:
+        uid = str(it["uid"])
+        lig_sdf = Path(it["lig_sdf"])
+        sdf_match = sdf_by_stem.get(uid) or sdf_by_stem.get(f"{uid}_all") or sdf_by_stem.get(f"{uid}_poses")
+        if npz is not None and (uid in npz or (len(staged_items) == 1 and len(npz.files) > 0)):
+            _, _, heavy_elems, heavy_bonds = parse_v2000_sdf_heavy(lig_sdf)
+            if uid in npz:
+                coords_key = uid
+            else:
+                coords_key = next((k for k in ("coords", "poses", "target") if k in npz), list(npz.keys())[0])
+            coords_stack = np.asarray(npz[coords_key], dtype=np.float64)
+            if coords_stack.ndim == 2:
+                coords_stack = coords_stack[None, ...]
+            meta_list = [
+                {
+                    "ranking_score": float(i),
+                    "cnn_score": max(0.01, 1.0 - 0.02 * i),
+                    "minimized_affinity": -8.5 + 0.05 * i,
+                    "pb_passed_count": 4,
+                    "not_far": True,
+                    "no_int_clash": True,
+                    "no_clash": True,
+                    "no_vol_clash": True,
+                    "intramol_valid": True,
+                }
+                for i in range(coords_stack.shape[0])
+            ]
+            parsed[uid] = (meta_list, coords_stack, heavy_elems, heavy_bonds)
+        elif sdf_match is not None:
+            parsed[uid] = parse_v2000_sdf_heavy(sdf_match)
+        elif len(staged_items) == 1 and sdf_by_stem:
+            parsed[uid] = parse_v2000_sdf_heavy(next(iter(sdf_by_stem.values())))
+        else:
+            raise RuntimeError(f"{engine} produced neither poses.npz entry nor SDF for {uid} in {out_dir}")
+    return parsed
 
 
 def run_ml_engine_batch(
@@ -501,11 +522,9 @@ def run_ml_engine_batch(
     inp_path: Path | None = None,
     debug: bool = False,
 ) -> tuple[dict[str, tuple[list[dict[str, Any]], dict[str, Any]]], dict[str, Any]]:
-    t0 = time.perf_counter()
-    results: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
-    n_samples = max(int(cfg.n_samples or 40), int(max_poses_per_lig))
-
     if engine == "external":
+        t0 = time.perf_counter()
+        results: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
         if not cfg.external_poses:
             raise ValueError("--dock-engine external requires --external-poses <sdf_or_dir>")
         for item in lig_items:
@@ -529,42 +548,95 @@ def run_ml_engine_batch(
             "blind": bool(cfg.blind),
         }
 
+    multi_items = [{**item, "receptor_st": receptor_st, "receptor_key": "shared"} for item in lig_items]
+    return run_ml_multi_receptor_batch(
+        engine,
+        multi_items,
+        cfg,
+        device_id=device_id,
+        max_poses_per_lig=max_poses_per_lig,
+        debug=debug,
+    )
+
+
+def run_ml_multi_receptor_batch(
+    engine: str,
+    items: list[dict[str, Any]],
+    cfg: MatchaConfig,
+    *,
+    device_id: int = 0,
+    max_poses_per_lig: int = 20,
+    debug: bool = False,
+) -> tuple[dict[str, tuple[list[dict[str, Any]], dict[str, Any]]], dict[str, Any]]:
+    t0 = time.perf_counter()
+    results: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+    n_samples = max(int(cfg.n_samples or 20), int(max_poses_per_lig))
+    if not items:
+        return results, {"engine": engine, "wall_time_s": 0.0, "n_ligands": 0, "n_receptors": 0, "n_samples": n_samples, "blind": bool(cfg.blind)}
+
     tmp_root = Path(tempfile.mkdtemp(prefix=f"cuda_ifd_{engine}_"))
     try:
-        rec_pdb = tmp_root / "receptor_intact.pdb"
-        _export_receptor_pdb(receptor_st, rec_pdb)
-        for item in lig_items:
+        rec_paths: dict[str, Path] = {}
+        staged: list[dict[str, Any]] = []
+        for item in items:
             uid = str(item["uid"])
+            rec_st = item["receptor_st"]
+            rec_key = str(item.get("receptor_key", f"rec_{id(rec_st)}"))
+            if rec_key not in rec_paths:
+                rec_pdb = tmp_root / f"receptor_{len(rec_paths):04d}.pdb"
+                _export_receptor_pdb(rec_st, rec_pdb)
+                rec_paths[rec_key] = rec_pdb
             lig_st = item["lig_st"]
             work_dir = tmp_root / uid
             work_dir.mkdir(parents=True, exist_ok=True)
             lig_sdf = work_dir / f"{uid}.sdf"
             _export_ligand_heavy_sdf(lig_st, lig_sdf)
-            max_p = int(item.get("max_poses", max_poses_per_lig))
+            staged.append(
+                {
+                    "uid": uid,
+                    "rec_pdb": rec_paths[rec_key],
+                    "lig_sdf": lig_sdf,
+                    "work_dir": work_dir,
+                    "lig_st": lig_st,
+                    "max_poses": int(item.get("max_poses", max_poses_per_lig)),
+                }
+            )
 
-            if engine == "matcha564k":
-                out_sdf = _run_matcha564k_single(rec_pdb, lig_sdf, work_dir, cfg, device_id, n_samples, debug)
-                poses, stats = load_external_sdf_poses(lig_st, out_sdf, pose_source=engine, max_poses=max_p, blind=bool(cfg.blind))
-            elif engine == "balmus":
-                out_sdf = _run_balmus_single(rec_pdb, lig_sdf, work_dir, cfg, device_id, n_samples, debug)
-                poses, stats = load_external_sdf_poses(lig_st, out_sdf, pose_source=engine, max_poses=max_p, blind=bool(cfg.blind))
-            elif engine in ("sigmatcha", "sigmatcha484k"):
-                meta_list, coords_stack, heavy_elems, heavy_bonds = _run_sigmatcha_single(
-                    engine, rec_pdb, lig_sdf, work_dir, cfg, device_id, n_samples, debug
-                )
+        if engine in ("sigmatcha", "sigmatcha484k"):
+            parsed_map = _run_sigmatcha_batch(engine, staged, tmp_root, cfg, device_id, n_samples, debug)
+            for st in staged:
+                uid = st["uid"]
+                meta_list, coords_stack, heavy_elems, heavy_bonds = parsed_map[uid]
                 poses, stats = filter_and_rank_matcha_poses(
-                    lig_st, meta_list, coords_stack, heavy_elems, heavy_bonds, blind=bool(cfg.blind), max_poses=max_p
+                    st["lig_st"],
+                    meta_list,
+                    coords_stack,
+                    heavy_elems,
+                    heavy_bonds,
+                    blind=bool(cfg.blind),
+                    max_poses=st["max_poses"],
                 )
                 for p in poses:
                     p["score"]["pose_source"] = engine
-            else:
-                raise ValueError(f"Unsupported ML engine: {engine!r}")
-            results[uid] = (poses, stats)
+                results[uid] = (poses, stats)
+        else:
+            for st in staged:
+                uid = st["uid"]
+                if engine == "matcha564k":
+                    out_sdf = _run_matcha564k_single(st["rec_pdb"], st["lig_sdf"], st["work_dir"], cfg, device_id, n_samples, debug)
+                    poses, stats = load_external_sdf_poses(st["lig_st"], out_sdf, pose_source=engine, max_poses=st["max_poses"], blind=bool(cfg.blind))
+                elif engine == "balmus":
+                    out_sdf = _run_balmus_single(st["rec_pdb"], st["lig_sdf"], st["work_dir"], cfg, device_id, n_samples, debug)
+                    poses, stats = load_external_sdf_poses(st["lig_st"], out_sdf, pose_source=engine, max_poses=st["max_poses"], blind=bool(cfg.blind))
+                else:
+                    raise ValueError(f"Unsupported ML engine: {engine!r}")
+                results[uid] = (poses, stats)
 
         return results, {
             "engine": engine,
             "wall_time_s": time.perf_counter() - t0,
-            "n_ligands": len(lig_items),
+            "n_ligands": len(items),
+            "n_receptors": len(rec_paths),
             "n_samples": n_samples,
             "blind": bool(cfg.blind),
         }

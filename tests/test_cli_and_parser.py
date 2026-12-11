@@ -65,6 +65,25 @@ def test_cli_schrodinger_flags():
     assert args_none.dock_engine == "glide"
     assert args_none.refine_engine == "none"
 
+    args_matcha = parse_schrodinger_args([
+        "--matcha",
+        "--matcha-scorer", "none",
+        "--matcha-filters",
+        "--matcha-gnina-workers", "6",
+        "a.inp", "b.inp",
+    ])
+    assert args_matcha.dock_engine == "matcha"
+    assert args_matcha.matcha_scorer == "none"
+    assert args_matcha.matcha_filters is True
+    assert args_matcha.matcha_gnina_workers == 6
+
+    args_min = parse_schrodinger_args(["--matcha", "--matcha-minimize", "--matcha-skip-filters", "a.inp"])
+    assert args_min.matcha_scorer == "gnina"
+    assert args_min.matcha_filters is False
+
+    args_nognina = parse_schrodinger_args(["--matcha", "--matcha-no-gnina", "a.inp"])
+    assert args_nognina.matcha_scorer == "none"
+
 
 def test_medchem_inp_format():
     medchem_inp = """INPUT_FILE\t/tmp/6LUD.sdf

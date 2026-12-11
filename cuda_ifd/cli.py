@@ -5,8 +5,9 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 USAGE_TEXT = """Usage: cuda-ifd [options] <jobname>.inp [<jobname2>.inp ...]
 
@@ -78,8 +79,15 @@ Configurable Stage-2 Flexible Pocket Refinement:
   --refine-backbone       Also minimize backbone atoms inside the refinement shell.
   --refine-passes <N>     Override number of Stage-2 refinement passes (default: .inp / 1).
   --matcha-dir <path>     Matcha installation root (auto-detects /mnt/ligandpro/soft/drug_design/matcha).
-  --matcha-samples <N>    Poses sampled per ligand by Matcha 2.0.0 (default: 40).
+  --matcha-samples <N>    Poses sampled per ligand by Matcha / ML engines (default: 20).
   --matcha-blind          Run blind whole-protein docking in Matcha (ignore box center).
+  --matcha-scorer <mode>  gnina_fast | gnina | none (default: gnina_fast; score-only without minimize).
+  --matcha-minimize       Enable GNINA L-BFGS minimization during Stage-1 Matcha scoring.
+  --matcha-no-minimize    Disable GNINA L-BFGS minimization during Stage-1 Matcha scoring (default).
+  --matcha-no-gnina       Skip GNINA Stage-1 scoring completely (alias for --matcha-scorer none).
+  --matcha-filters        Run PoseBusters fast-filter pass on Stage-1 Matcha poses.
+  --matcha-skip-filters   Skip PoseBusters fast-filter pass on Stage-1 Matcha poses (default).
+  --matcha-gnina-workers <N> Concurrent GNINA workers during Stage-1 scoring (default: 8).
   --engine-repo <path>    Override source repository path for new ML Stage-1 engines.
   --engine-checkpoint <p> Override checkpoint path for new ML Stage-1 engines.
   --engine-config <path>  Override config / secondary checkpoint path for ML Stage-1 engines.
@@ -100,6 +108,9 @@ class CLIArgs:
     matcha_dir: str | None = None
     matcha_samples: int | None = None
     matcha_blind: bool = False
+    matcha_scorer: str | None = None
+    matcha_gnina_workers: int | None = None
+    matcha_filters: bool | None = None
     external_poses: str | None = None
     engine_repo: str | None = None
     engine_checkpoint: str | None = None
@@ -140,6 +151,8 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-dock_engine", "--dock-engine", "--dock_engine", "--engine",
         "--matcha-dir", "--matcha_dir",
         "--matcha-samples", "--matcha_samples",
+        "--matcha-scorer", "--matcha_scorer",
+        "--matcha-gnina-workers", "--matcha_gnina_workers",
         "--external-poses", "--external_poses", "-external_poses",
         "--stage3-mode", "--stage3_mode",
         "--refine-engine", "--refine_engine",
@@ -174,6 +187,11 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
         "-glide", "--glide", "--glide-stage1",
         "--refine-backbone", "--refine_backbone",
         "--matcha-blind", "--matcha_blind",
+        "--matcha-minimize", "--matcha_minimize",
+        "--matcha-no-minimize", "--matcha_no_minimize",
+        "--matcha-no-gnina", "--matcha_no_gnina",
+        "--matcha-filters", "--matcha_filters",
+        "--matcha-skip-filters", "--matcha_skip_filters",
     }
 
     i = 0
@@ -219,6 +237,12 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 res.matcha_dir = val
             elif low in ("--matcha-samples", "--matcha_samples"):
                 res.matcha_samples = max(1, int(val))
+            elif low in ("--matcha-scorer", "--matcha_scorer"):
+                if val.lower() not in ("gnina_fast", "gnina", "none"):
+                    raise SystemExit(f"cuda-ifd: invalid --matcha-scorer {val!r} (expected gnina_fast|gnina|none)")
+                res.matcha_scorer = val.lower()
+            elif low in ("--matcha-gnina-workers", "--matcha_gnina_workers"):
+                res.matcha_gnina_workers = max(1, int(val))
             elif low in ("--external-poses", "--external_poses", "-external_poses"):
                 res.external_poses = val
                 if res.dock_engine is None:
@@ -291,6 +315,16 @@ def parse_schrodinger_args(argv: list[str]) -> CLIArgs:
                 res.refine_backbone = True
             elif low in ("--matcha-blind", "--matcha_blind"):
                 res.matcha_blind = True
+            elif low in ("--matcha-minimize", "--matcha_minimize"):
+                res.matcha_scorer = "gnina"
+            elif low in ("--matcha-no-minimize", "--matcha_no_minimize"):
+                res.matcha_scorer = "gnina_fast"
+            elif low in ("--matcha-no-gnina", "--matcha_no_gnina"):
+                res.matcha_scorer = "none"
+            elif low in ("--matcha-filters", "--matcha_filters"):
+                res.matcha_filters = True
+            elif low in ("--matcha-skip-filters", "--matcha_skip_filters"):
+                res.matcha_filters = False
             else:
                 res.compat_flags[low.lstrip("-")] = True
             i += 1
@@ -313,6 +347,9 @@ def build_matcha_config(args: CLIArgs):
         matcha_dir=args.matcha_dir,
         n_samples=args.matcha_samples,
         blind=True if args.matcha_blind else None,
+        scorer=args.matcha_scorer,
+        gnina_workers=args.matcha_gnina_workers,
+        run_filters=args.matcha_filters,
         external_poses=args.external_poses,
         engine_repo=args.engine_repo,
         engine_checkpoint=args.engine_checkpoint,
@@ -324,14 +361,16 @@ def build_matcha_config(args: CLIArgs):
 
 
 def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg):
-    """Batch Matcha inference once across multiple .inp files that share the same receptor."""
+    """Batch Matcha / SigMatcha inference once across multiple .inp files (single or multi-receptor)."""
     from schrodinger import structure
     from cuda_ifd.inp_parser import parse_ifd_inp
     from cuda_ifd.stages.flex_trim import get_apo_receptor, parse_binding_site_coords
-    from cuda_ifd.stages.matcha_engine import parse_matcha_config_from_spec, run_matcha_batch
+    from cuda_ifd.stages.matcha_engine import parse_matcha_config_from_spec, run_matcha_multi_receptor_batch
+    from cuda_ifd.stages.ml_engines import run_ml_multi_receptor_batch
     from cuda_ifd.stages.pipeline import _resolve_path, _select_ligands
     from cuda_ifd.stages.pprep import run_pprep_stage
 
+    batchable_engines = ("matcha", "hybrid", "sigmatcha", "sigmatcha484k")
     groups: dict[tuple, list[dict]] = {}
     for inp in inp_paths:
         p = Path(inp)
@@ -340,7 +379,7 @@ def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg
         try:
             spec = parse_ifd_inp(str(p))
             eff_cfg = parse_matcha_config_from_spec(spec, matcha_cfg)
-            if eff_cfg.engine not in ("matcha", "hybrid") or not spec.input_files:
+            if eff_cfg.engine not in batchable_engines or not spec.input_files:
                 continue
             rec_path = _resolve_path(spec.base_dir, spec.input_files[0]).resolve()
             pprep_rmsd = None
@@ -357,13 +396,14 @@ def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg
                     lig_file = _resolve_path(spec.base_dir, stg.params["LIGAND_FILE"]).resolve()
                     ligs_to_dock = stg.params.get("LIGANDS_TO_DOCK", "all")
                 if stg.kind == "INITIAL_DOCKING":
-                    initial_n_poses = 40
+                    initial_n_poses = 20
                 elif stg.kind in ("GLIDE_DOCKING2", "COVALENT_DOCKING", "COVDOCK") and initial_n_poses == 20:
                     initial_n_poses = int(stg.params.get("DOCKING_POSES_PER_LIG", "20"))
             if lig_file is None or not lig_file.exists() or not rec_path.exists():
                 continue
             first_bs = first_bs or "ligand :400"
-            gkey = (str(rec_path), pprep_rmsd, first_bs, eff_cfg.blind, eff_cfg.n_samples)
+            eng_group = "matcha" if eff_cfg.engine in ("matcha", "hybrid") else eff_cfg.engine
+            gkey = (eng_group, eff_cfg.blind, eff_cfg.n_samples, eff_cfg.scorer, eff_cfg.run_filters)
             groups.setdefault(gkey, []).append(
                 {
                     "inp_key": str(p.resolve()),
@@ -384,26 +424,32 @@ def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg
         if len(items) < 2:
             continue
         ref = items[0]
-        rec_st = structure.StructureReader.read(str(ref["rec_path"]))
-        if ref["pprep_rmsd"] is not None:
-            rec_st, _ = run_pprep_stage(rec_st, rmsd_limit=ref["pprep_rmsd"], device_id=args.gpu)
-        try:
-            apo_complete = get_apo_receptor(rec_st, ref["binding_site"])
-        except Exception:
-            apo_complete = rec_st.copy()
-        box_center = None
-        if not ref["cfg"].blind:
-            try:
-                site_xyz, _ = parse_binding_site_coords(rec_st, ref["binding_site"])
-                if site_xyz is not None and len(site_xyz) > 0:
-                    box_center = site_xyz.mean(axis=0)
-            except Exception:
-                box_center = None
+        eng_group = gkey[0]
+        rec_cache: dict[tuple[str, float | None, str], tuple[Any, Any]] = {}
 
         batch_items = []
         uid_lookup: dict[str, tuple[str, int]] = {}
         max_p = 20
         for j_idx, it in enumerate(items):
+            rkey = (str(it["rec_path"]), it["pprep_rmsd"], it["binding_site"])
+            if rkey not in rec_cache:
+                rec_st = structure.StructureReader.read(str(it["rec_path"]))
+                if it["pprep_rmsd"] is not None:
+                    rec_st, _ = run_pprep_stage(rec_st, rmsd_limit=it["pprep_rmsd"], device_id=args.gpu)
+                try:
+                    apo_complete = get_apo_receptor(rec_st, it["binding_site"])
+                except Exception:
+                    apo_complete = rec_st.copy()
+                box_center = None
+                if not it["cfg"].blind:
+                    try:
+                        site_xyz, _ = parse_binding_site_coords(rec_st, it["binding_site"])
+                        if site_xyz is not None and len(site_xyz) > 0:
+                            box_center = site_xyz.mean(axis=0)
+                    except Exception:
+                        box_center = None
+                rec_cache[rkey] = (apo_complete, box_center)
+            apo_complete, box_center = rec_cache[rkey]
             ligs = _select_ligands(it["lig_file"], it["ligs_to_dock"])
             for l_idx, l_st in enumerate(ligs):
                 uid = f"j{j_idx:04d}_l{l_idx:04d}"
@@ -412,6 +458,8 @@ def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg
                 batch_items.append(
                     {
                         "uid": uid,
+                        "receptor_st": apo_complete,
+                        "receptor_key": f"{it['rec_path']}|{it['pprep_rmsd']}|{it['binding_site']}",
                         "lig_st": l_st,
                         "box_center": box_center,
                         "max_poses": it["max_poses"],
@@ -419,22 +467,38 @@ def _prebatch_matcha_across_inps(inp_paths: list[str], args: CLIArgs, matcha_cfg
                 )
         if not batch_items:
             continue
+        n_recs = len(rec_cache)
         print(
-            f"[cuda-ifd] Shared-receptor Matcha batch: {len(items)} .inp jobs, "
-            f"{len(batch_items)} ligand(s), receptor={ref['rec_path'].name}"
+            f"[cuda-ifd] Warm {eng_group} batch: {len(items)} .inp jobs, "
+            f"{len(batch_items)} ligand(s), {n_recs} receptor(s), samples={ref['cfg'].n_samples}"
         )
-        m_res, m_meta = run_matcha_batch(
-            apo_complete,
-            batch_items,
-            ref["cfg"],
-            device_id=args.gpu,
-            max_poses_per_lig=max_p,
-            debug=args.debug,
-        )
-        print(
-            f"[cuda-ifd] Matcha batch done in {m_meta['wall_time_s']:.2f} s "
-            f"(esm_cache={'hit' if m_meta['esm_cache_hit'] else 'miss'}, inf={m_meta['inference_time_s']:.2f} s)"
-        )
+        if eng_group == "matcha":
+            m_res, m_meta = run_matcha_multi_receptor_batch(
+                batch_items,
+                ref["cfg"],
+                device_id=args.gpu,
+                max_poses_per_lig=max_p,
+                debug=args.debug,
+            )
+            print(
+                f"[cuda-ifd] Matcha batch done in {m_meta['wall_time_s']:.2f} s "
+                f"(esm_cache={'hit' if m_meta['esm_cache_hit'] else 'miss'}, "
+                f"inf={m_meta['inference_time_s']:.2f} s, gnina={m_meta['gnina_time_s']:.2f} s, "
+                f"scorer={m_meta['scorer']})"
+            )
+        else:
+            m_res, m_meta = run_ml_multi_receptor_batch(
+                eng_group,
+                batch_items,
+                ref["cfg"],
+                device_id=args.gpu,
+                max_poses_per_lig=max_p,
+                debug=args.debug,
+            )
+            print(
+                f"[cuda-ifd] {eng_group} batch done in {m_meta['wall_time_s']:.2f} s "
+                f"({len(batch_items)} ligand(s), {n_recs} receptor(s))"
+            )
         for uid, (inp_key, l_idx) in uid_lookup.items():
             if uid in m_res:
                 precomputed_by_inp.setdefault(inp_key, {})[l_idx] = m_res[uid]
